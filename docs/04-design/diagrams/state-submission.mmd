@@ -1,0 +1,19 @@
+stateDiagram-v2
+[*] --> Draft
+Draft --> Submitted : 学生提交
+Draft --> Cancelled : 学生放弃/任务撤销
+Submitted --> Grading : 接收提交并创建批改任务
+Submitted --> SubmissionError : 保存失败
+SubmissionError --> Submitted : 重试成功/幂等校验
+SubmissionError --> Draft : 可恢复草稿
+Grading --> Graded : 批改成功
+Grading --> GradingFailed : AI/批改服务异常
+GradingFailed --> Grading : 重试或人工重新处理
+GradingFailed --> PendingManualReview : 超过重试阈值
+PendingManualReview --> Graded : 教师补录评价
+Graded --> [*]
+Cancelled --> [*]
+note right of Submitted
+每次提交生成独立 Submission ID，
+不得覆盖历史提交。
+end note
