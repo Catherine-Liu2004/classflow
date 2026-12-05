@@ -1,0 +1,27 @@
+sequenceDiagram
+autonumber
+actor 学生 as 参与者
+participant UI as ClassFlow 前端
+participant API as 业务 API
+participant SVC as 提交服务
+participant DB as 数据库
+学生->>UI: 填写答案并点击提交
+UI->>API: 提交 在线提交答案 请求
+API->>API: 身份认证与权限校验
+alt 权限或参数校验失败
+  API-->>UI: 返回校验错误
+  UI-->>学生: 重复请求幂等处理；任务关闭、网络/数据库失败时提示重试
+else 校验通过
+  API->>SVC: 执行业务操作
+  SVC->>DB: 读取/写入业务数据
+  DB-->>SVC: 返回数据结果
+  alt 业务处理成功
+    SVC-->>API: 校验任务状态、权限和答案格式
+    API-->>UI: 创建独立 Submission 并返回提交凭证
+    UI-->>学生: 展示处理结果
+  else 业务或依赖异常
+    SVC-->>API: 返回异常及错误码
+    API-->>UI: 返回可识别错误/重试状态
+    UI-->>学生: 重复请求幂等处理；任务关闭、网络/数据库失败时提示重试
+  end
+end

@@ -1,0 +1,27 @@
+sequenceDiagram
+autonumber
+actor 教师 as 参与者
+participant UI as ClassFlow 前端
+participant API as 业务 API
+participant SVC as 课堂服务
+participant DB as 数据库
+教师->>UI: 配置活动、资料、题目并点击发布
+UI->>API: 提交 发布学习任务 请求
+API->>API: 身份认证与权限校验
+alt 权限或参数校验失败
+  API-->>UI: 返回校验错误
+  UI-->>教师: 配置缺失或通知失败时显示状态并允许重试
+else 校验通过
+  API->>SVC: 执行业务操作
+  SVC->>DB: 读取/写入业务数据
+  DB-->>SVC: 返回数据结果
+  alt 业务处理成功
+    SVC-->>API: 校验活动配置与发布权限
+    API-->>UI: 更新活动状态并通知学生
+    UI-->>教师: 展示处理结果
+  else 业务或依赖异常
+    SVC-->>API: 返回异常及错误码
+    API-->>UI: 返回可识别错误/重试状态
+    UI-->>教师: 配置缺失或通知失败时显示状态并允许重试
+  end
+end
