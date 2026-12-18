@@ -8,6 +8,3 @@
 - [模型索引](models/README.md)、[概要设计](docs/04-design/architecture.md)、[详细设计](docs/04-design/detailed-design.md)、[接口契约](api/openapi.yaml)
 - [迭代计划](docs/07-management/iteration-plan.md)、[测试计划](docs/05-testing/test-plan.md)、[部署说明](docs/06-delivery/deployment.md)
 - [评审状态](docs/07-management/review-register.md)、[AI 使用记录](docs/07-management/ai-use-report.md)
-
-## 协作
-每项工作关联 Issue，独立分支与 PR，非作者人工评审且 CI 通过后合并。禁止直接推 main。未经真实评审不得把候选基线或发布候选称为已签字/已发布。
