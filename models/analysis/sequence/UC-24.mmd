@@ -1,0 +1,16 @@
+sequenceDiagram
+ actor U as 教师
+ participant API as API
+ participant S as 成绩导入服务
+ participant DB as Repository
+ U->>API: 导入线下作业成绩
+ API->>S: 鉴权及校验
+ alt 合法请求
+ S->>DB: 校验文件与知识点并原子导入
+ DB-->>S: 持久化结果
+ S-->>API: 成功
+ API-->>U: 显示结果与来源
+ else 异常
+ S-->>API: 错误行导致拒绝
+ API-->>U: 明确错误
+ end
