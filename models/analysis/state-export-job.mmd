@@ -1,0 +1,14 @@
+stateDiagram-v2
+[*] --> Created
+Created --> Validating : 用户发起课时导出
+Validating --> Queued : 参数和权限校验通过
+Validating --> Rejected : 参数非法/无权访问
+Queued --> Exporting : 工作任务启动
+Exporting --> Completed : JSON 生成并校验成功
+Exporting --> Failed : 数据库/序列化/存储异常
+Failed --> Queued : 修复后重试
+Failed --> PermanentlyFailed : 超过重试阈值
+Completed --> Downloaded : 用户下载
+Downloaded --> [*]
+Rejected --> [*]
+PermanentlyFailed --> [*]
