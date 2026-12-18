@@ -1,0 +1,16 @@
+sequenceDiagram
+ actor U as 学生
+ participant API as API
+ participant S as 自评服务
+ participant DB as Repository
+ U->>API: 提交课时自评
+ API->>S: 鉴权及校验
+ alt 合法请求
+ S->>DB: 验证成员并追加自评
+ DB-->>S: 持久化结果
+ S-->>API: 成功
+ API-->>U: 显示结果与来源
+ else 异常
+ S-->>API: 越权或非法自评
+ API-->>U: 明确错误
+ end

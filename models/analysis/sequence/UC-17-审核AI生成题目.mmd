@@ -1,0 +1,27 @@
+sequenceDiagram
+autonumber
+actor A as 教师
+participant UI as ClassFlow 前端
+participant API as 业务 API
+participant S as 题库服务
+participant DB as 数据库
+A->>UI: 选择候选题并通过/修改/驳回
+UI->>API: 提交用例请求
+API->>API: 身份认证与权限校验
+alt 权限或参数校验失败
+ API-->>UI: 返回校验错误
+ UI-->>A: 候选题已处理或保存失败时提示冲突并刷新
+else 校验通过
+ API->>S: 执行业务操作
+ S->>DB: 读取/写入业务数据
+ DB-->>S: 返回数据结果
+ alt 业务成功
+  S-->>API: 校验审核权限及候选题状态
+  API-->>UI: 通过则定稿；修改则新建版本；驳回则标记
+  UI-->>A: 展示处理结果
+ else 业务/依赖异常
+  S-->>API: 返回异常及错误码
+  API-->>UI: 返回错误/重试状态
+  UI-->>A: 候选题已处理或保存失败时提示冲突并刷新
+ end
+end
