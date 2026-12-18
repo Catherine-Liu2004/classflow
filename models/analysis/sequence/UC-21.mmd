@@ -1,0 +1,16 @@
+sequenceDiagram
+ actor U as 教师/管理员候选
+ participant API as API
+ participant S as 初始化服务
+ participant DB as Repository
+ U->>API: 导入初始化数据
+ API->>S: 鉴权及校验
+ alt 合法请求
+ S->>DB: 验证来源、导入54课时包
+ DB-->>S: 持久化结果
+ S-->>API: 成功
+ API-->>U: 显示结果与来源
+ else 异常
+ S-->>API: 数据校验失败，回滚
+ API-->>U: 明确错误
+ end
