@@ -1,0 +1,10 @@
+flowchart LR
+ UI[Web UI] --> ROUTE[Classroom routes]
+ ROUTE --> AUTH[Identity access policy]
+ ROUTE --> CS[ClassroomService]
+ CS --> AUTH
+ CS --> TX[Transactional repository]
+ TX --> DB[(Submissions / Tasks / Enrollment)]
+ CS --> NOTIFY[Notification port]
+ CS --> STATS[Progress calculator]
+ STATS --> TX
