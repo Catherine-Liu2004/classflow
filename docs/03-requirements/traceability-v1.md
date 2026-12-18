@@ -24,11 +24,11 @@
 |FR-TEA-02|UC-18|#22|ActivityAssignment, Submission|models/analysis/sequence/UC-18-查看班级统计.mmd|D03|AT-UC-18|
 |FR-TEA-02、FR-TEA-03、FR-DATA-01|UC-19|#23|LessonArchive, AIInteraction, Submission|models/analysis/sequence/UC-19-查询学习过程.mmd|D05|AT-UC-19|
 |FR-DATA-02、FR-DATA-03|UC-20|#24|ExportJob, LessonArchive, DataProvenance|models/analysis/sequence/UC-20-导出学情JSON.mmd|D05|AT-UC-20|
-|FR-RES-03|UC-21|#39|Source package, DataProvenance|models/analysis/sequence/UC-21.mmd|D02|AT-UC-21|
-|FR-PREP-03、FR-AUTH-02|UC-22|#39|Activity, AIConfig|models/analysis/sequence/UC-22.mmd|D04|AT-UC-22|
-|FR-STU-04|UC-23|#39|SelfAssessment, Lesson, User|models/analysis/sequence/UC-23.mmd|D05|AT-UC-23|
-|FR-DATA-04|UC-24|#39|OfflineGrade, KnowledgePoint, User|models/analysis/sequence/UC-24.mmd|D05|AT-UC-24|
-|FR-DEMO-01|UC-25|#39|Lesson, Activity, Submission, ExportJob, DataProvenance|models/analysis/sequence/UC-25.mmd|D06|AT-UC-25|
+|FR-RES-03|UC-21|#87|Source package, DataProvenance|models/analysis/sequence/UC-21.mmd|D02|AT-UC-21|
+|FR-PREP-03、FR-AUTH-02|UC-22|#88|Activity, AIConfig|models/analysis/sequence/UC-22.mmd|D04|AT-UC-22|
+|FR-STU-04|UC-23|#91|SelfAssessment, Lesson, User|models/analysis/sequence/UC-23.mmd|D05|AT-UC-23|
+|FR-DATA-04|UC-24|#90|OfflineGrade, KnowledgePoint, User|models/analysis/sequence/UC-24.mmd|D05|AT-UC-24|
+|FR-DEMO-01|UC-25|#89|Lesson, Activity, Submission, ExportJob, DataProvenance|models/analysis/sequence/UC-25.mmd|D06|AT-UC-25|
 |CR-40（候选）|UC-26|#40|User|models/analysis/use-cases.puml|D01|AT-UC-26，待审批|
 
 ## 非功能需求
