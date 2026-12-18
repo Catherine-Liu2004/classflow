@@ -1,0 +1,20 @@
+flowchart LR
+ T[教师浏览器] -->|HTTPS| API[FastAPI]
+ S[学生浏览器] -->|HTTPS| API
+ API --> ID[Identity]
+ API --> R[Resource]
+ API --> C[Classroom]
+ API --> A[AI module]
+ API --> X[Archive]
+ ID --> DB[(SQLite WAL)]
+ R --> DB
+ C --> DB
+ A --> DB
+ X --> DB
+ C --> N[Notification]
+ N --> API
+ A --> AD[AI Adapter]
+ AD --> M[Mock]
+ AD --> EXT[外部AI服务]
+ X --> JSON[版本化JSON]
+ JSON --> D[下游分析]
