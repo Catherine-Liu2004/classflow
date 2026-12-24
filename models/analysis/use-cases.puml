@@ -5,7 +5,6 @@ actor 学生 as S
 actor "外部AI服务" as A
 actor "下游分析系统" as D
 actor 测试人员 as Q
-actor "管理员（候选）" as M
 rectangle ClassFlow {
  usecase "UC-01 用户登录与角色识别" as UC01
  usecase "UC-02 创建与管理课程" as UC02
@@ -32,7 +31,6 @@ rectangle ClassFlow {
  usecase "UC-23 提交课时自评" as UC23
  usecase "UC-24 导入线下作业成绩" as UC24
  usecase "UC-25 初始化独立演示" as UC25
- usecase "UC-26 管理账号（待批准）" as UC26
 }
 T --> UC01
 S --> UC01
@@ -65,5 +63,4 @@ T --> UC22
 S --> UC23
 T --> UC24
 Q --> UC25
-M --> UC26
 @enduml
