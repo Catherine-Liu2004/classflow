@@ -27,7 +27,7 @@
 |FR-STU-04|UC-23|#91|SelfAssessment, Lesson, User|models/analysis/sequence/UC-23.mmd|D05|AT-UC-23| B3 | @2454304hzy |
 |FR-DATA-04|UC-24|#90|OfflineGrade, KnowledgePoint, User|models/analysis/sequence/UC-24.mmd|D05|AT-UC-24| B3 | @2454304hzy |
 |FR-DEMO-01|UC-25|#89|Lesson, Activity, Submission, ExportJob, DataProvenance|models/analysis/sequence/UC-25.mmd|D06|AT-UC-25| C3 | @tongsir-9527 |
-|CR-40（候选）|UC-26|#40|User|models/analysis/use-cases.puml|D01|AT-UC-26，待审批| A3 | @Catherine-Liu2004 |
+|CR-40（不纳入本期）|UC-26（历史编号）|#40|—|—|—|不执行，保留历史追溯| — | — |
 
 ## 非功能需求
 主要负责人承担跨模块验证协调；NFR-07 由 B 验证提交恢复，C2 验证 AI 异常恢复，A3 提供事务与数据库约束支持。
