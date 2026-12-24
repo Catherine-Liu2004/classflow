@@ -19,6 +19,7 @@ class SliceTests(unittest.TestCase):
         r=self.client.post("/api/v1/login",json={"username":u,"password":p}); self.assertEqual(r.status_code,200)
         return r.json()["token"]
     def post(self,url,data,token): return self.client.post("/api/v1"+url,json=data,headers={"Authorization":"Bearer "+token})
+    def put(self,url,data,token): return self.client.put("/api/v1"+url,json=data,headers={"Authorization":"Bearer "+token})
     def get(self,url,token): return self.client.get("/api/v1"+url,headers={"Authorization":"Bearer "+token})
     def join(self): self.assertEqual(self.post(f"/courses/{self.course}/join",{},self.student).status_code,200)
     def test_login_invalid(self): self.assertEqual(self.client.post("/api/v1/login",json={"username":"teacher","password":"bad"}).status_code,401)
@@ -45,6 +46,39 @@ class SliceTests(unittest.TestCase):
         path=f"/tasks/{self.task}/submissions"
         self.post(path,{"answer":"private","idempotency_key":"a"},self.student)
         self.assertEqual(self.get(path,self.outsider).json(),[])
+    def test_ai_hint_disabled_by_default(self):
+        self.join()
+        r=self.post(f"/activities/{self.task}/hints",{"prompt":"help","request_id":"r1"},self.student)
+        self.assertEqual(r.status_code,403)
+        rows=self.get(f"/activities/{self.task}/ai-interactions",self.teacher).json()
+        self.assertEqual(len(rows),1)
+        self.assertEqual(rows[0]["status"],"Rejected")
+        self.assertIsNone(rows[0]["response"])
+
+    def test_ai_hint_enabled_returns_marked_response_and_logs(self):
+        self.join()
+        cfg=self.put(f"/activities/{self.task}/ai-config",{"enabled":True,"prompt":"hint only"},self.teacher)
+        self.assertEqual(cfg.status_code,200)
+        self.assertTrue(cfg.json()["enabled"])
+        r=self.post(f"/activities/{self.task}/hints",{"prompt":"help me","request_id":"r2"},self.student)
+        self.assertEqual(r.status_code,200)
+        data=r.json()
+        self.assertEqual(data["status"],"Responded")
+        self.assertEqual(data["source_type"],"mock")
+        self.assertTrue(data["ai_generated"])
+        self.assertIn("[AI-MOCK]", data["response"])
+        rows=self.get(f"/activities/{self.task}/ai-interactions",self.student).json()
+        self.assertEqual(len(rows),1)
+        self.assertEqual(rows[0]["status"],"Responded")
+        self.assertEqual(rows[0]["source_type"],"mock")
+        teacher_rows=self.get(f"/activities/{self.task}/ai-interactions",self.teacher).json()
+        self.assertEqual(len(teacher_rows),1)
+        self.assertIn("student_id", teacher_rows[0])
+
+    def test_ai_config_requires_teacher(self):
+        self.join()
+        r=self.put(f"/activities/{self.task}/ai-config",{"enabled":True,"prompt":"x"},self.student)
+        self.assertEqual(r.status_code,403)
     def test_health_and_ui(self):
         self.assertEqual(self.client.get("/health").json()["status"],"ok")
         self.assertIn("ClassFlow",self.client.get("/").text)
