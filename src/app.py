@@ -140,11 +140,24 @@ def submit(task_id:int,x:SubmissionInput,user=Depends(auth)):
         old=c.execute("SELECT * FROM submissions WHERE task_id=? AND student_id=? AND idem=?",(task_id,user["id"],x.idempotency_key)).fetchone()
         if old:
             if old["answer"]!=x.answer: raise HTTPException(409,"Key reused with different answer")
-            return {"id":old["id"],"attempt":old["attempt"],"replayed":True}
+            return {
+                "id": old["id"],
+                "student_id": old["student_id"],
+                "attempt": old["attempt"],
+                "submitted_at": old["submitted_at"],
+                "replayed": True,
+            }
         if t["status"]!="Published": raise HTTPException(409,"Task closed")
         attempt=c.execute("SELECT COALESCE(MAX(attempt),0)+1 FROM submissions WHERE task_id=? AND student_id=?",(task_id,user["id"])).fetchone()[0]
         sid=c.execute("INSERT INTO submissions(task_id,student_id,answer,idem,attempt) VALUES (?,?,?,?,?)",(task_id,user["id"],x.answer,x.idempotency_key,attempt)).lastrowid
-        return {"id":sid,"attempt":attempt,"replayed":False}
+        row=c.execute("SELECT id,student_id,attempt,submitted_at FROM submissions WHERE id=?",(sid,)).fetchone()
+        return {
+            "id": row["id"],
+            "student_id": row["student_id"],
+            "attempt": row["attempt"],
+            "submitted_at": row["submitted_at"],
+            "replayed": False,
+        }
 
 @app.get("/api/v1/tasks/{task_id}/submissions")
 def history(task_id:int,user=Depends(auth)):
