@@ -35,6 +35,8 @@ def initialize():
         CREATE TABLE IF NOT EXISTS enrollments(course_id INTEGER REFERENCES courses(id), student_id INTEGER REFERENCES users(id), PRIMARY KEY(course_id,student_id));
         CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY, course_id INTEGER NOT NULL REFERENCES courses(id), title TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'Published');
         CREATE TABLE IF NOT EXISTS submissions(id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id), student_id INTEGER NOT NULL REFERENCES users(id), answer TEXT NOT NULL, idem TEXT NOT NULL, attempt INTEGER NOT NULL, submitted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(task_id,student_id,idem), UNIQUE(task_id,student_id,attempt));
+        CREATE TABLE IF NOT EXISTS ai_configs(task_id INTEGER PRIMARY KEY REFERENCES tasks(id), enabled INTEGER NOT NULL DEFAULT 0, prompt TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+        CREATE TABLE IF NOT EXISTS ai_interactions(id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id), student_id INTEGER NOT NULL REFERENCES users(id), prompt TEXT NOT NULL, response TEXT, status TEXT NOT NULL, source_type TEXT NOT NULL DEFAULT 'mock', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
         """)
         for name, pwd, role in [("teacher","teacher-demo","teacher"),("student","student-demo","student"),("student2","student2-demo","student")]:
             salt=secrets.token_hex(16)
@@ -57,6 +59,12 @@ class TaskInput(BaseModel):
 class SubmissionInput(BaseModel):
     answer:str=Field(min_length=1,max_length=10000)
     idempotency_key:str=Field(min_length=1,max_length=100)
+class AIConfigInput(BaseModel):
+    enabled: bool
+    prompt: str = Field(default="", max_length=2000)
+class HintInput(BaseModel):
+    prompt: str = Field(min_length=1, max_length=2000)
+    request_id: str = Field(min_length=1, max_length=100)
 
 def auth(authorization: str | None=Header(default=None)):
     if not authorization or not authorization.startswith("Bearer "): raise HTTPException(401,"Authentication required")
@@ -80,6 +88,10 @@ def task_access(c, task_id, user):
     if not task: raise HTTPException(404,"Task not found")
     access(c,task["course_id"],user)
     return task
+
+def mock_ai_hint(prompt: str) -> str:
+    """Mock AI adapter. Clearly marked as simulated; not a real model call."""
+    return f"[AI-MOCK] 提示：请先回顾任务要求，再分步检查你的思路。你的问题：{prompt}"
 
 @app.get("/health")
 def health(): return {"status":"ok","mode":"synthetic-demo"}
@@ -164,6 +176,80 @@ def progress(task_id:int,user=Depends(auth)):
         total=c.execute("SELECT COUNT(*) FROM enrollments WHERE course_id=?",(t["course_id"],)).fetchone()[0]
         submitted=c.execute("SELECT COUNT(DISTINCT student_id) FROM submissions WHERE task_id=?",(task_id,)).fetchone()[0]
         return {"total":total,"submitted":submitted,"pending":total-submitted,"completion_rate":submitted/total if total else 0}
+
+@app.put("/api/v1/activities/{activity_id}/ai-config")
+def configure_ai(activity_id:int, x:AIConfigInput, user=Depends(auth)):
+    role(user,"teacher")
+    with db() as c:
+        task_access(c, activity_id, user)
+        c.execute(
+            """
+            INSERT INTO ai_configs(task_id, enabled, prompt, updated_at)
+            VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(task_id) DO UPDATE SET
+                enabled=excluded.enabled,
+                prompt=excluded.prompt,
+                updated_at=CURRENT_TIMESTAMP
+            """,
+            (activity_id, 1 if x.enabled else 0, x.prompt),
+        )
+        row = c.execute("SELECT * FROM ai_configs WHERE task_id=?", (activity_id,)).fetchone()
+        return {"task_id": row["task_id"], "enabled": bool(row["enabled"]), "prompt": row["prompt"]}
+
+@app.post("/api/v1/activities/{activity_id}/hints")
+def request_hint(activity_id:int, x:HintInput, user=Depends(auth)):
+    role(user,"student")
+    with db() as c:
+        task_access(c, activity_id, user)
+        cfg = c.execute("SELECT * FROM ai_configs WHERE task_id=?", (activity_id,)).fetchone()
+        if not cfg or not cfg["enabled"]:
+            # 记录被拒绝的交互，但不调用外部 AI
+            c.execute(
+                "INSERT INTO ai_interactions(task_id, student_id, prompt, response, status, source_type) VALUES (?,?,?,?,?,?)",
+                (activity_id, user["id"], x.prompt, None, "Rejected", "mock"),
+            )
+            raise HTTPException(403, "AI is disabled for this activity")
+        # Pending
+        cur = c.execute(
+            "INSERT INTO ai_interactions(task_id, student_id, prompt, response, status, source_type) VALUES (?,?,?,?,?,?)",
+            (activity_id, user["id"], x.prompt, None, "Pending", "mock"),
+        )
+        interaction_id = cur.lastrowid
+        c.commit()
+        try:
+            response = mock_ai_hint(x.prompt)
+            c.execute(
+                "UPDATE ai_interactions SET response=?, status=?, source_type=? WHERE id=?",
+                (response, "Responded", "mock", interaction_id),
+            )
+            c.commit()
+            return {
+                "interaction_id": interaction_id,
+                "status": "Responded",
+                "source_type": "mock",
+                "ai_generated": True,
+                "response": response,
+            }
+        except Exception:
+            c.execute("UPDATE ai_interactions SET status=? WHERE id=?", ("Failed", interaction_id))
+            c.commit()
+            raise HTTPException(503, "AI service unavailable")
+
+@app.get("/api/v1/activities/{activity_id}/ai-interactions")
+def list_ai_interactions(activity_id:int, user=Depends(auth)):
+    with db() as c:
+        task_access(c, activity_id, user)
+        if user["role"] == "student":
+            rows = c.execute(
+                "SELECT id, task_id, prompt, response, status, source_type, created_at FROM ai_interactions WHERE task_id=? AND student_id=? ORDER BY id",
+                (activity_id, user["id"]),
+            ).fetchall()
+        else:
+            rows = c.execute(
+                "SELECT id, task_id, student_id, prompt, response, status, source_type, created_at FROM ai_interactions WHERE task_id=? ORDER BY id",
+                (activity_id,),
+            ).fetchall()
+        return [dict(r) for r in rows]
 
 @app.get("/",response_class=HTMLResponse,include_in_schema=False)
 def homepage(): return (Path(__file__).parent/"index.html").read_text(encoding="utf-8")
