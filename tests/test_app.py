@@ -45,6 +45,20 @@ class SliceTests(unittest.TestCase):
         path=f"/tasks/{self.task}/submissions"
         self.post(path,{"answer":"private","idempotency_key":"a"},self.student)
         self.assertEqual(self.get(path,self.outsider).json(),[])
+    def test_history_ordered_and_no_student_id_for_student(self):
+        self.join(); path=f"/tasks/{self.task}/submissions"
+        self.post(path,{"answer":"first","idempotency_key":"h1"},self.student)
+        self.post(path,{"answer":"second","idempotency_key":"h2"},self.student)
+        rows=self.get(path,self.student).json()
+        self.assertEqual(len(rows),2)
+        self.assertEqual([r["attempt"] for r in rows],[1,2])
+        self.assertEqual([r["answer"] for r in rows],["first","second"])
+        for r in rows:
+            self.assertNotIn("student_id", r)
+            self.assertTrue(r["submitted_at"])
+        teacher_rows=self.get(path,self.teacher).json()
+        self.assertEqual(len(teacher_rows),2)
+        self.assertIn("student_id", teacher_rows[0])
     def test_health_and_ui(self):
         self.assertEqual(self.client.get("/health").json()["status"],"ok")
         self.assertIn("ClassFlow",self.client.get("/").text)
