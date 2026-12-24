@@ -163,7 +163,26 @@ def progress(task_id:int,user=Depends(auth)):
         t=task_access(c,task_id,user)
         total=c.execute("SELECT COUNT(*) FROM enrollments WHERE course_id=?",(t["course_id"],)).fetchone()[0]
         submitted=c.execute("SELECT COUNT(DISTINCT student_id) FROM submissions WHERE task_id=?",(task_id,)).fetchone()[0]
-        return {"total":total,"submitted":submitted,"pending":total-submitted,"completion_rate":submitted/total if total else 0}
+        last=c.execute("SELECT MAX(submitted_at) AS last_submitted_at FROM submissions WHERE task_id=?",(task_id,)).fetchone()["last_submitted_at"]
+        latest=c.execute(
+            """
+            SELECT s.id, s.student_id, u.name AS student_name, s.attempt, s.submitted_at
+            FROM submissions s JOIN users u ON u.id = s.student_id
+            WHERE s.task_id=?
+            ORDER BY s.submitted_at DESC, s.id DESC
+            LIMIT 5
+            """,
+            (task_id,),
+        ).fetchall()
+        return {
+            "task_id": task_id,
+            "total": total,
+            "submitted": submitted,
+            "pending": total - submitted,
+            "completion_rate": submitted / total if total else 0,
+            "last_submitted_at": last,
+            "latest_submissions": [dict(r) for r in latest],
+        }
 
 @app.get("/",response_class=HTMLResponse,include_in_schema=False)
 def homepage(): return (Path(__file__).parent/"index.html").read_text(encoding="utf-8")
