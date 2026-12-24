@@ -45,6 +45,31 @@ class SliceTests(unittest.TestCase):
         path=f"/tasks/{self.task}/submissions"
         self.post(path,{"answer":"private","idempotency_key":"a"},self.student)
         self.assertEqual(self.get(path,self.outsider).json(),[])
+    def test_submission_returns_submitter_and_timestamp(self):
+        self.join()
+        path = f"/tasks/{self.task}/submissions"
+        resp = self.post(path, {"answer": "my answer", "idempotency_key": "ts-1"}, self.student)
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+        self.assertEqual(data["attempt"], 1)
+        self.assertFalse(data["replayed"])
+        self.assertIn("student_id", data)
+        self.assertIsNotNone(data["student_id"])
+        self.assertIn("submitted_at", data)
+        self.assertTrue(data["submitted_at"])
+
+        replay = self.post(path, {"answer": "my answer", "idempotency_key": "ts-1"}, self.student)
+        self.assertEqual(replay.status_code, 200)
+        rdata = replay.json()
+        self.assertTrue(rdata["replayed"])
+        self.assertEqual(rdata["id"], data["id"])
+        self.assertEqual(rdata["student_id"], data["student_id"])
+        self.assertEqual(rdata["submitted_at"], data["submitted_at"])
+
+        history = self.get(path, self.student).json()
+        self.assertEqual(len(history), 1)
+        self.assertEqual(history[0]["student_id"], data["student_id"])
+        self.assertTrue(history[0]["submitted_at"])
     def test_health_and_ui(self):
         self.assertEqual(self.client.get("/health").json()["status"],"ok")
         self.assertIn("ClassFlow",self.client.get("/").text)
