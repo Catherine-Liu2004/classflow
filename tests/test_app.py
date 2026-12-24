@@ -45,6 +45,25 @@ class SliceTests(unittest.TestCase):
         path=f"/tasks/{self.task}/submissions"
         self.post(path,{"answer":"private","idempotency_key":"a"},self.student)
         self.assertEqual(self.get(path,self.outsider).json(),[])
+    def test_student_pending_tasks_only_authorized_courses(self):
+        # 未加入课程：按 course_id 查应 403
+        self.assertEqual(
+            self.get(f"/courses/{self.course}/tasks", self.student).status_code, 403
+        )
+        # 加入课程后：course tasks 可见，且 student/tasks 返回该任务
+        self.join()
+        resp = self.get("/student/tasks", self.student)
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+        self.assertEqual(len(data), 1)
+        self.assertEqual(data[0]["task_id"], self.task)
+        self.assertEqual(data[0]["title"], "Try a sorting example")
+        self.assertEqual(data[0]["status"], "Published")
+        self.assertEqual(data[0]["course_id"], self.course)
+        # 另一个未加入课程的学生看不到该任务
+        self.assertEqual(self.get("/student/tasks", self.outsider).json(), [])
+        # 教师不能访问该学生接口
+        self.assertEqual(self.get("/student/tasks", self.teacher).status_code, 403)
     def test_health_and_ui(self):
         self.assertEqual(self.client.get("/health").json()["status"],"ok")
         self.assertIn("ClassFlow",self.client.get("/").text)
