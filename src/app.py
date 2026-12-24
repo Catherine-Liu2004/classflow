@@ -154,7 +154,19 @@ def history(task_id:int,user=Depends(auth)):
         params=[task_id]
         if user["role"]=="student":
             sql+=" AND student_id=?";params.append(user["id"])
-        return [dict(r) for r in c.execute(sql+" ORDER BY id",params)]
+        rows=c.execute(sql+" ORDER BY submitted_at, id",params).fetchall()
+        if user["role"]=="student":
+            # 学生只看本人记录，不暴露 student_id，避免泄露他人信息
+            return [
+                {
+                    "id": r["id"],
+                    "answer": r["answer"],
+                    "attempt": r["attempt"],
+                    "submitted_at": r["submitted_at"],
+                }
+                for r in rows
+            ]
+        return [dict(r) for r in rows]
 
 @app.get("/api/v1/tasks/{task_id}/progress")
 def progress(task_id:int,user=Depends(auth)):
