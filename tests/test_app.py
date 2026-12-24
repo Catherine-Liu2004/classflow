@@ -45,6 +45,33 @@ class SliceTests(unittest.TestCase):
         path=f"/tasks/{self.task}/submissions"
         self.post(path,{"answer":"private","idempotency_key":"a"},self.student)
         self.assertEqual(self.get(path,self.outsider).json(),[])
+    def test_progress_shows_counts_and_latest_record(self):
+        self.join()
+        self.post(f"/courses/{self.course}/join",{},self.outsider)
+        # 尚无提交：已交 0，未交 2，无最新记录
+        p0=self.get(f"/tasks/{self.task}/progress",self.teacher).json()
+        self.assertEqual(p0["total"],2)
+        self.assertEqual(p0["submitted"],0)
+        self.assertEqual(p0["pending"],2)
+        self.assertIsNone(p0["last_submitted_at"])
+        self.assertEqual(p0["latest_submissions"],[])
+        # 学生提交后：已交 1，未交 1，返回最新记录
+        self.post(f"/tasks/{self.task}/submissions",{"answer":"a1","idempotency_key":"p1"},self.student)
+        p1=self.get(f"/tasks/{self.task}/progress",self.teacher).json()
+        self.assertEqual(p1["submitted"],1)
+        self.assertEqual(p1["pending"],1)
+        self.assertIsNotNone(p1["last_submitted_at"])
+        self.assertEqual(len(p1["latest_submissions"]),1)
+        self.assertEqual(p1["latest_submissions"][0]["student_id"], p1["latest_submissions"][0]["student_id"])
+        self.assertEqual(p1["latest_submissions"][0]["attempt"],1)
+        # 另一学生提交后，最新记录为 2 条
+        self.post(f"/tasks/{self.task}/submissions",{"answer":"a2","idempotency_key":"p2"},self.outsider)
+        p2=self.get(f"/tasks/{self.task}/progress",self.teacher).json()
+        self.assertEqual(p2["submitted"],2)
+        self.assertEqual(p2["pending"],0)
+        self.assertEqual(len(p2["latest_submissions"]),2)
+        # 学生访问监控 403
+        self.assertEqual(self.get(f"/tasks/{self.task}/progress",self.student).status_code,403)
     def test_health_and_ui(self):
         self.assertEqual(self.client.get("/health").json()["status"],"ok")
         self.assertIn("ClassFlow",self.client.get("/").text)
