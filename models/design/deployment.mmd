@@ -1,0 +1,11 @@
+flowchart LR
+ subgraph LAB[教学机房内网]
+ S[学生机浏览器 x35-50] -->|LAN HTTPS| P[教师机浏览器/反向代理]
+ T[教师浏览器] --> P
+ P --> API[Uvicorn FastAPI]
+ API --> DB[(SQLite本地磁盘)]
+ API --> FS[教学资料及导出目录]
+ API --> MOCK[Mock AI]
+ end
+ API -->|受控HTTPS 可选| EXT[外部AI服务]
+ FS -->|经授权JSON| DOWN[下游分析系统]
