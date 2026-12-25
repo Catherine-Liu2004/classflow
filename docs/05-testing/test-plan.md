@@ -17,7 +17,7 @@ PR 运行 unittest 与编译检查；失败阻断合并（main required checks �
 |NFR-10 / AT-NUC-10|真实/合成/模拟三类来源（仅模拟真实标签的测试fixture）|查询和导出|区分并关联来源ID，不误称真实|
 性能环境须记录 CPU/RAM/OS、数据库版本、数据量、网络延迟与加载脚本；指标为目标非实测结果。
 ## 验收用例库
-每条 AT-UC-01~25 对应 user-stories.md 的 Given/When/Then（UC-21~25见 analysis-spec.md），具体模型和设计见 traceability-v1.md。对教师/学生越权、无效任务、重试、AI拒绝、未审核题、导出失败加入负例。管理员候选 AT-UC-26 仅审批后执行。
-初版单元/集成测试：test_app.py（登录、发布、加入、查询、多次提交、幂等冲突、越权、监控）。后续 AI/导出不能标记已测试，记录 Not Run。
+每条 AT-UC-01~25 对应 user-stories.md 的 Given/When/Then（UC-21~25见 analysis-spec.md），具体模型和设计见 traceability-v1.md。对教师/学生越权、无效任务、重试、AI拒绝、未审核题、导出失败加入负例。UC-26 已排除本期（#40），不执行 AT-UC-26。
+首个切片候选单元/集成测试（#45，尚待合并）：test_app.py（登录、发布、加入、查询、多次提交、幂等冲突、越权、监控）。后续 AI/导出不能标记已测试，记录 Not Run。
 ## 测试报告模板
 版本/commit；环境；执行日期；覆盖率工具、分子分母；各 TC 预期/实际/状态；缺陷 Issue；复测；验收人员与签字。当前仅以真实执行结果另行登记，未实测不写通过。

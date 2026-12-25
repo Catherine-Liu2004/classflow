@@ -1,6 +1,6 @@
 # 部署方案
 部署拓扑见 models/design/deployment.mmd。机房本地教师机（或小型服务器）运行 Uvicorn 与 FastAPI、SQLite 文件及资源/导出目录；学生机浏览器经教学内网 HTTP/HTTPS 访问；生产环境应加反向代理、HTTPS、访问日志及数据库备份。外部 AI 只由后端通过 HTTPS 访问，内网不可用时切换明确标记的 Mock。不可把真实数据/密钥提交公开仓库。
-## v0.1.0 候选本地运行
+## v0.1.0 候选本地运行（须先合并并验证 #45/#46 或其后续替代实现）
 在仓库根目录：
 ```bash
 python -m venv .venv
