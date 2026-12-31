@@ -21,3 +21,11 @@ PR 运行 unittest 与编译检查；失败阻断合并（main required checks �
 首个切片候选单元/集成测试（#45，尚待合并）：test_app.py（登录、发布、加入、查询、多次提交、幂等冲突、越权、监控）。后续 AI/导出不能标记已测试，记录 Not Run。
 ## 测试报告模板
 版本/commit；环境；执行日期；覆盖率工具、分子分母；各 TC 预期/实际/状态；缺陷 Issue；复测；验收人员与签字。当前仅以真实执行结果另行登记，未实测不写通过。
+
+## B 系列本地验证补充（2026-12-31）
+`python -m pytest -q` 与 CI 同款 `python -m unittest discover -s tests -q` 均收集 42 个测试并全部通过；
+`python -m compileall -q src tests` 通过。覆盖 #10–#13、#18–#22、#26、#27、#90、#91 的
+权限、幂等、恢复、WebSocket、自评、成绩导入、统计和并发正确性；详细逐文件证据见
+`docs/05-testing/b-series-test-evidence.md`，性能样本见 `nfr-26-performance-evidence.md`。
+这些是候选实现的本地自动化记录，不代替 CI 运行结果、非作者人工评审、真实网络或机房验收；
+未达到或未测项目仍按 Not Run/待人工确认记录。
