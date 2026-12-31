@@ -502,6 +502,30 @@ def publish_feedback(submission_id:int, x:FeedbackInput, user=Depends(auth)):
         )
         return result
 
+@app.get("/api/v1/student/feedback")
+def student_feedback(task_id:int|None=None, course_id:int|None=None, user=Depends(auth)):
+    role(user, "student")
+    with db() as c:
+        rows = c.execute(
+            """
+            SELECT gr.id, gr.feedback, gr.score, gr.error_tags,
+                   gr.created_at AS published_at,
+                   s.id AS submission_id, s.attempt,
+                   t.id AS task_id, t.title AS task_title,
+                   c.id AS course_id, c.name AS course_name
+            FROM grading_records gr
+            JOIN submissions s ON s.id = gr.submission_id
+            JOIN tasks t ON t.id = s.task_id
+            JOIN courses c ON c.id = t.course_id
+            WHERE s.student_id = ?
+              AND (? IS NULL OR t.id = ?)
+              AND (? IS NULL OR c.id = ?)
+            ORDER BY gr.created_at DESC, gr.id DESC
+            """,
+            (user["id"], task_id, task_id, course_id, course_id),
+        ).fetchall()
+        return [feedback_payload(row) for row in rows]
+
 @app.get("/api/v1/tasks/{task_id}/progress")
 def progress(task_id:int,user=Depends(auth)):
     return progress_snapshot(task_id, user)
