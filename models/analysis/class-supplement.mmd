@@ -1,0 +1,20 @@
+classDiagram
+class Activity
+class User
+class KnowledgePoint
+class AIInteraction
+class AIConfig {
+ +int version
+ +bool enabled
+ +string prompt
+ +string rubric
+}
+class OfflineGrade {
+ +UUID id
+ +decimal score
+ +datetime importedAt
+}
+Activity "1" --> "0..*" AIConfig : versioned config
+AIConfig "1" --> "0..*" AIInteraction : applies
+KnowledgePoint "1" --> "0..*" OfflineGrade : mapped
+User "1" --> "0..*" OfflineGrade : assessed

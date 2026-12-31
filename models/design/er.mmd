@@ -1,0 +1,92 @@
+erDiagram
+ USER ||--o{ COURSE : owns
+ USER ||--o{ ENROLLMENT : joins
+ COURSE ||--o{ ENROLLMENT : contains
+ COURSE ||--o{ LESSON : offers
+ TEXTBOOK ||--o{ UNIT : organizes
+ UNIT ||--o{ LESSON : describes
+ LESSON ||--o{ KNOWLEDGE_POINT : includes
+ LESSON ||--o{ MATERIAL : references
+ LESSON ||--o{ ACTIVITY : has
+ ACTIVITY ||--o{ ACTIVITY_ASSIGNMENT : distributes
+ USER ||--o{ ACTIVITY_ASSIGNMENT : receives
+ ACTIVITY ||--o{ ACTIVITY_QUESTION : links
+ QUESTION_VERSION ||--o{ ACTIVITY_QUESTION : used_in
+ QUESTION ||--o{ QUESTION_VERSION : versions
+ ACTIVITY_ASSIGNMENT ||--o{ SUBMISSION : collects
+ SUBMISSION ||--o{ GRADING_RECORD : evaluates
+ ACTIVITY ||--o{ AI_CONFIG : configures
+ ACTIVITY_ASSIGNMENT ||--o{ AI_INTERACTION : logs
+ SUBMISSION |o--o{ AI_INTERACTION : context
+ USER ||--o{ SELF_ASSESSMENT : provides
+ LESSON ||--o{ SELF_ASSESSMENT : collects
+ LESSON ||--o| LESSON_ARCHIVE : archives
+ LESSON ||--o{ EXPORT_JOB : exports
+ LESSON ||--o{ DATA_PROVENANCE : tracks
+ USER ||--o{ OFFLINE_GRADE : receives
+ KNOWLEDGE_POINT ||--o{ OFFLINE_GRADE : maps
+ USER {
+ int id PK
+ string username UK
+ string password_hash
+ string role
+ bool active
+ }
+ COURSE {
+ int id PK
+ int teacher_id FK
+ string name
+ }
+ ENROLLMENT {
+ int course_id PK,FK
+ int user_id PK,FK
+ }
+ LESSON {
+ int id PK
+ int course_id FK
+ int unit_id FK
+ string title
+ }
+ ACTIVITY {
+ int id PK
+ int lesson_id FK
+ string title
+ string status
+ int sort_order
+ }
+ ACTIVITY_ASSIGNMENT {
+ int id PK
+ int activity_id FK
+ int student_id FK
+ string status
+ }
+ SUBMISSION {
+ int id PK
+ int assignment_id FK
+ int attempt_no
+ string answer
+ string idempotency_key
+ datetime submitted_at
+ }
+ GRADING_RECORD {
+ int id PK
+ int submission_id FK
+ string feedback
+ string error_tags
+ }
+ AI_INTERACTION {
+ int id PK
+ int assignment_id FK
+ int submission_id FK
+ string prompt
+ string response
+ string status
+ string source_type
+ datetime created_at
+ }
+ EXPORT_JOB {
+ int id PK
+ int lesson_id FK
+ string schema_version
+ string status
+ }

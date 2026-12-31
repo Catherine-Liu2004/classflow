@@ -1,0 +1,173 @@
+classDiagram
+direction LR
+class User {
+  +UUID id
+  +string username
+  +string passwordHash
+  +Role role
+  +bool active
+  +login()
+}
+class Enrollment {
+  +UUID id
+  +UUID userId
+  +UUID courseId
+  +string status
+  +datetime joinedAt
+}
+class Course {
+  +UUID id
+  +string name
+  +string grade
+  +createLesson()
+}
+class Textbook {
+  +UUID id
+  +string title
+  +string publisher
+}
+class Unit {
+  +UUID id
+  +string title
+  +int sortOrder
+}
+class Lesson {
+  +UUID id
+  +string title
+  +string description
+  +string status
+  +datetime startedAt
+  +datetime endedAt
+}
+class Material {
+  +UUID id
+  +string name
+  +string fileType
+  +string storagePath
+  +datetime uploadedAt
+}
+class KnowledgePoint {
+  +UUID id
+  +string name
+  +string description
+}
+class Activity {
+  +UUID id
+  +string title
+  +string type
+  +int sortOrder
+  +string status
+}
+class ActivityAssignment {
+  +UUID id
+  +UUID activityId
+  +UUID studentId
+  +datetime publishedAt
+  +string status
+}
+class Question {
+  +UUID id
+  +string stem
+  +string questionType
+  +string status
+}
+class QuestionVersion {
+  +UUID id
+  +UUID questionId
+  +int version
+  +string content
+  +string reviewStatus
+}
+class Submission {
+  +UUID id
+  +UUID activityId
+  +UUID studentId
+  +int attemptNo
+  +string answer
+  +string status
+  +datetime submittedAt
+}
+class GradingRecord {
+  +UUID id
+  +UUID submissionId
+  +decimal score
+  +string feedback
+  +string errorTags
+  +string graderType
+  +datetime gradedAt
+}
+class AIInteraction {
+  +UUID id
+  +UUID studentId
+  +UUID lessonId
+  +UUID activityId
+  +UUID submissionId
+  +string prompt
+  +string response
+  +string status
+  +datetime createdAt
+}
+class SelfAssessment {
+  +UUID id
+  +UUID studentId
+  +UUID lessonId
+  +string content
+  +datetime submittedAt
+}
+class LessonArchive {
+  +UUID id
+  +UUID lessonId
+  +string archiveStatus
+  +datetime archivedAt
+}
+class ExportJob {
+  +UUID id
+  +UUID lessonId
+  +string schemaVersion
+  +string status
+  +string filePath
+  +datetime createdAt
+}
+class DataProvenance {
+  +UUID id
+  +string sourceType
+  +string sourceRef
+  +datetime recordedAt
+}
+class AIService {
+  <<external>>
+  +generateQuestion()
+  +gradeSubmission()
+  +answerQuestion()
+}
+class NotificationGateway {
+  <<external>>
+  +publishEvent()
+}
+User "1" --> "0..*" Enrollment : joins
+Course "1" --> "0..*" Enrollment : contains
+Course "1" --> "1" Textbook : uses
+Textbook "1" --> "1..*" Unit : organizes
+Unit "1" --> "1..*" Lesson : contains
+Lesson "1" --> "0..*" KnowledgePoint : covers
+Lesson "1" --> "0..*" Material : references
+Lesson "1" --> "0..*" Activity : contains
+Activity "1" --> "0..*" Question : uses
+Question "1" --> "1..*" QuestionVersion : versions
+Activity "1" --> "0..*" ActivityAssignment : publishes
+User "1" --> "0..*" ActivityAssignment : receives
+ActivityAssignment "1" --> "0..*" Submission : collects
+Submission "1" --> "0..*" GradingRecord : gradedAs
+User "1" --> "0..*" Submission : submits
+User "1" --> "0..*" AIInteraction : asks
+Lesson "1" --> "0..*" AIInteraction : records
+Activity "1" --> "0..*" AIInteraction : context
+Submission "0..1" --> "0..*" AIInteraction : relatedTo
+User "1" --> "0..*" SelfAssessment : writes
+Lesson "1" --> "0..*" SelfAssessment : collects
+Lesson "1" --> "0..1" LessonArchive : archivedAs
+Lesson "1" --> "0..*" ExportJob : exports
+Lesson "1" --> "0..*" DataProvenance : tracks
+AIService ..> AIInteraction : provides response
+AIService ..> GradingRecord : returns grading
+NotificationGateway ..> ActivityAssignment : notifies
