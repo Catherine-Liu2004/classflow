@@ -374,6 +374,42 @@ def progress_snapshot(task_id: int, user: dict) -> dict:
             "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         }
 
+@app.get("/api/v1/tasks/{task_id}/students/{student_id}/submissions")
+def student_submission_detail(task_id:int, student_id:int, user=Depends(auth)):
+    role(user, "teacher")
+    with db() as c:
+        task = task_access(c, task_id, user)
+        student = c.execute(
+            "SELECT id,name FROM users WHERE id=? AND role='student'", (student_id,)
+        ).fetchone()
+        if not student:
+            raise HTTPException(404, "Student not found")
+        enrolled = c.execute(
+            "SELECT 1 FROM enrollments WHERE course_id=? AND student_id=?",
+            (task["course_id"], student_id),
+        ).fetchone()
+        if not enrolled:
+            raise HTTPException(404, "Student is not enrolled in this course")
+        rows = c.execute(
+            """
+            SELECT id, answer, attempt, submitted_at
+            FROM submissions WHERE task_id=? AND student_id=?
+            ORDER BY submitted_at, id
+            """,
+            (task_id, student_id),
+        ).fetchall()
+        if not rows:
+            raise HTTPException(404, "No submissions found for this student")
+        return {
+            "task_id": task["id"],
+            "task_title": task["title"],
+            "course_id": task["course_id"],
+            "student_id": student["id"],
+            "student_name": student["name"],
+            "total_attempts": len(rows),
+            "submissions": [dict(row) for row in rows],
+        }
+
 @app.get("/api/v1/tasks/{task_id}/progress")
 def progress(task_id:int,user=Depends(auth)):
     return progress_snapshot(task_id, user)
