@@ -1,9 +1,9 @@
 """AI-assisted demonstration slice. Synthetic data only; no production authentication."""
-import os, sqlite3, secrets, hashlib, hmac
+import os, sqlite3, secrets, hashlib, hmac, asyncio
 from contextlib import contextmanager, asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
-from fastapi import FastAPI, HTTPException, Header, Depends
+from fastapi import FastAPI, HTTPException, Header, Depends, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field, field_validator
 
@@ -109,12 +109,21 @@ class SubmissionInput(BaseModel):
     answer:str=Field(min_length=1,max_length=10000)
     idempotency_key:str=Field(min_length=1,max_length=100)
 
+def user_for_token(token: str | None):
+    if not token:
+        return None
+    with db() as c:
+        user = c.execute(
+            "SELECT u.id,u.name,u.role FROM users u JOIN sessions s ON s.user_id=u.id WHERE s.token=?",
+            (token,),
+        ).fetchone()
+    return dict(user) if user else None
+
 def auth(authorization: str | None=Header(default=None)):
     if not authorization or not authorization.startswith("Bearer "): raise HTTPException(401,"Authentication required")
-    with db() as c:
-        user=c.execute("SELECT u.id,u.name,u.role FROM users u JOIN sessions s ON s.user_id=u.id WHERE s.token=?",(authorization[7:],)).fetchone()
+    user = user_for_token(authorization[7:])
     if not user: raise HTTPException(401,"Invalid session")
-    return dict(user)
+    return user
 
 def role(user, expected):
     if user["role"]!=expected: raise HTTPException(403,"Role forbidden")
@@ -327,14 +336,82 @@ def history(task_id:int,user=Depends(auth)):
             ]
         return [dict(row) for row in rows]
 
-@app.get("/api/v1/tasks/{task_id}/progress")
-def progress(task_id:int,user=Depends(auth)):
+def progress_snapshot(task_id: int, user: dict) -> dict:
+    """Consistent snapshot used by polling and WebSocket subscribers."""
     role(user,"teacher")
     with db() as c:
         t=task_access(c,task_id,user)
         total=c.execute("SELECT COUNT(*) FROM enrollments WHERE course_id=?",(t["course_id"],)).fetchone()[0]
-        submitted=c.execute("SELECT COUNT(DISTINCT student_id) FROM submissions WHERE task_id=?",(task_id,)).fetchone()[0]
-        return {"total":total,"submitted":submitted,"pending":total-submitted,"completion_rate":submitted/total if total else 0}
+        submitted=c.execute(
+            """
+            SELECT COUNT(DISTINCT s.student_id)
+            FROM submissions s JOIN enrollments e
+              ON e.course_id=? AND e.student_id=s.student_id
+            WHERE s.task_id=?
+            """,
+            (t["course_id"], task_id),
+        ).fetchone()[0]
+        last=c.execute("SELECT MAX(submitted_at) AS last_submitted_at FROM submissions WHERE task_id=?",(task_id,)).fetchone()["last_submitted_at"]
+        latest=c.execute(
+            """
+            SELECT s.id, s.student_id, u.name AS student_name, s.attempt, s.submitted_at
+            FROM submissions s JOIN users u ON u.id = s.student_id
+            WHERE s.task_id=?
+            ORDER BY s.submitted_at DESC, s.id DESC
+            LIMIT 5
+            """,
+            (task_id,),
+        ).fetchall()
+        return {
+            "task_id": task_id,
+            "task_title": t["title"],
+            "total": total,
+            "submitted": submitted,
+            "pending": total - submitted,
+            "completion_rate": submitted / total if total else 0,
+            "last_submitted_at": last,
+            "latest_submissions": [dict(r) for r in latest],
+            "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+
+@app.get("/api/v1/tasks/{task_id}/progress")
+def progress(task_id:int,user=Depends(auth)):
+    return progress_snapshot(task_id, user)
+
+@app.websocket("/api/v1/ws/tasks/{task_id}/progress")
+async def progress_stream(websocket: WebSocket, task_id: int, token: str | None = None):
+    """Teacher-only live snapshot; the token travels in the query string because
+    browser WebSocket clients cannot set an Authorization header.
+    """
+    user = user_for_token(token)
+    if not user:
+        await websocket.close(code=4401)
+        return
+    try:
+        await asyncio.to_thread(progress_snapshot, task_id, user)
+    except HTTPException as exc:
+        code = 4403 if exc.status_code == 403 else 4404 if exc.status_code == 404 else 4400
+        await websocket.close(code=code)
+        return
+    await websocket.accept()
+    previous = None
+    try:
+        while True:
+            try:
+                snapshot = await asyncio.to_thread(progress_snapshot, task_id, user)
+            except HTTPException:
+                await websocket.close(code=1011)
+                break
+            if snapshot != previous:
+                await websocket.send_json({"type": "progress", "data": snapshot})
+                previous = snapshot
+            try:
+                # Reading with a short timeout both notices disconnects and yields to the loop.
+                await asyncio.wait_for(websocket.receive_text(), timeout=0.2)
+            except asyncio.TimeoutError:
+                pass
+    except WebSocketDisconnect:
+        pass
 
 @app.get("/",response_class=HTMLResponse,include_in_schema=False)
 def homepage(): return (Path(__file__).parent/"index.html").read_text(encoding="utf-8")
