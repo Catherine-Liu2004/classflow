@@ -1,10 +1,11 @@
 """AI-assisted demonstration slice. Synthetic data only; no production authentication."""
 import os, sqlite3, secrets, hashlib, hmac
 from contextlib import contextmanager, asynccontextmanager
+from datetime import datetime
 from pathlib import Path
 from fastapi import FastAPI, HTTPException, Header, Depends
 from fastapi.responses import HTMLResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 DB = os.environ.get("CLASSFLOW_DB", "classflow-demo.db")
 
@@ -25,6 +26,23 @@ def db():
 def password_hash(password, salt):
     return hashlib.pbkdf2_hmac("sha256", password.encode(), salt.encode(), 120000).hex()
 
+def get_or_create_default_lesson(c, course_id, created_by=None):
+    """Compatibility bucket for tasks created before lessons were explicit."""
+    lesson = c.execute(
+        "SELECT * FROM lessons WHERE course_id=? AND title='默认课时' ORDER BY id LIMIT 1",
+        (course_id,),
+    ).fetchone()
+    if lesson:
+        return lesson
+    if created_by is None:
+        course = c.execute("SELECT teacher_id FROM courses WHERE id=?", (course_id,)).fetchone()
+        created_by = course["teacher_id"] if course else None
+    lesson_id = c.execute(
+        "INSERT INTO lessons(course_id,title,created_by) VALUES (?,?,?)",
+        (course_id, "默认课时", created_by),
+    ).lastrowid
+    return c.execute("SELECT * FROM lessons WHERE id=?", (lesson_id,)).fetchone()
+
 def initialize():
     with db() as c:
         c.execute("PRAGMA journal_mode=WAL")
@@ -32,10 +50,25 @@ def initialize():
         CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, salt TEXT NOT NULL, password TEXT NOT NULL, role TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id));
         CREATE TABLE IF NOT EXISTS courses(id INTEGER PRIMARY KEY, name TEXT NOT NULL, teacher_id INTEGER NOT NULL REFERENCES users(id));
+        CREATE TABLE IF NOT EXISTS lessons(id INTEGER PRIMARY KEY, course_id INTEGER NOT NULL REFERENCES courses(id), title TEXT NOT NULL, created_by INTEGER REFERENCES users(id), created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
         CREATE TABLE IF NOT EXISTS enrollments(course_id INTEGER REFERENCES courses(id), student_id INTEGER REFERENCES users(id), PRIMARY KEY(course_id,student_id));
-        CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY, course_id INTEGER NOT NULL REFERENCES courses(id), title TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'Published');
+        CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY, course_id INTEGER NOT NULL REFERENCES courses(id), lesson_id INTEGER REFERENCES lessons(id), title TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'Published', deadline TEXT);
         CREATE TABLE IF NOT EXISTS submissions(id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id), student_id INTEGER NOT NULL REFERENCES users(id), answer TEXT NOT NULL, idem TEXT NOT NULL, attempt INTEGER NOT NULL, submitted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(task_id,student_id,idem), UNIQUE(task_id,student_id,attempt));
         """)
+        # Lightweight migrations keep a database created by the first slice usable.
+        task_columns = {row["name"] for row in c.execute("PRAGMA table_info(tasks)")}
+        if "deadline" not in task_columns:
+            c.execute("ALTER TABLE tasks ADD COLUMN deadline TEXT")
+        if "lesson_id" not in task_columns:
+            c.execute("ALTER TABLE tasks ADD COLUMN lesson_id INTEGER REFERENCES lessons(id)")
+        for task_course in c.execute(
+            "SELECT DISTINCT course_id FROM tasks WHERE lesson_id IS NULL"
+        ).fetchall():
+            lesson = get_or_create_default_lesson(c, task_course["course_id"])
+            c.execute(
+                "UPDATE tasks SET lesson_id=? WHERE course_id=? AND lesson_id IS NULL",
+                (lesson["id"], task_course["course_id"]),
+            )
         for name, pwd, role in [("teacher","teacher-demo","teacher"),("student","student-demo","student"),("student2","student2-demo","student")]:
             salt=secrets.token_hex(16)
             c.execute("INSERT OR IGNORE INTO users(name,salt,password,role) VALUES (?,?,?,?)",(name,salt,password_hash(pwd,salt),role))
@@ -52,8 +85,26 @@ class Login(BaseModel):
     password:str
 class CourseInput(BaseModel):
     name:str=Field(min_length=1,max_length=100)
+class LessonInput(BaseModel):
+    title:str=Field(min_length=1,max_length=200)
 class TaskInput(BaseModel):
     title:str=Field(min_length=1,max_length=200)
+    deadline:str|None=Field(default=None,max_length=50)
+    lesson_id:int|None=Field(default=None,ge=1)
+
+    @field_validator("deadline")
+    @classmethod
+    def deadline_must_be_iso_datetime(cls, value):
+        if value is None:
+            return None
+        candidate = value.strip()
+        if not candidate:
+            raise ValueError("deadline must be a valid ISO-8601 date or datetime")
+        try:
+            datetime.fromisoformat(candidate.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise ValueError("deadline must be a valid ISO-8601 date or datetime") from exc
+        return candidate
 class SubmissionInput(BaseModel):
     answer:str=Field(min_length=1,max_length=10000)
     idempotency_key:str=Field(min_length=1,max_length=100)
@@ -80,6 +131,15 @@ def task_access(c, task_id, user):
     if not task: raise HTTPException(404,"Task not found")
     access(c,task["course_id"],user)
     return task
+
+def lesson_payload(row):
+    return {
+        "id": row["id"],
+        "course_id": row["course_id"],
+        "title": row["title"],
+        "created_by": row["created_by"],
+        "created_at": row["created_at"],
+    }
 
 @app.get("/health")
 def health(): return {"status":"ok","mode":"synthetic-demo"}
@@ -122,14 +182,62 @@ def publish(course_id:int,x:TaskInput,user=Depends(auth)):
     role(user,"teacher")
     with db() as c:
         access(c,course_id,user)
-        n=c.execute("INSERT INTO tasks(course_id,title) VALUES (?,?)",(course_id,x.title)).lastrowid
-        return {"id":n,"title":x.title,"status":"Published"}
+        if x.lesson_id is not None:
+            lesson = c.execute("SELECT * FROM lessons WHERE id=?", (x.lesson_id,)).fetchone()
+            if not lesson or lesson["course_id"] != course_id:
+                raise HTTPException(422, "Lesson does not belong to course")
+        else:
+            lesson = get_or_create_default_lesson(c, course_id, user["id"])
+        n=c.execute(
+            "INSERT INTO tasks(course_id,lesson_id,title,deadline) VALUES (?,?,?,?)",
+            (course_id,lesson["id"],x.title,x.deadline),
+        ).lastrowid
+        return {
+            "id": n,
+            "title": x.title,
+            "status": "Published",
+            "deadline": x.deadline,
+            "lesson_id": lesson["id"],
+        }
 
 @app.get("/api/v1/courses/{course_id}/tasks")
 def tasks(course_id:int,user=Depends(auth)):
     with db() as c:
         access(c,course_id,user)
-        return [dict(r) for r in c.execute("SELECT id,title,status FROM tasks WHERE course_id=? AND status='Published'",(course_id,))]
+        return [dict(r) for r in c.execute("SELECT id,title,status,deadline,lesson_id FROM tasks WHERE course_id=? AND status='Published' ORDER BY id",(course_id,))]
+
+@app.post("/api/v1/courses/{course_id}/lessons", status_code=201)
+def create_lesson(course_id:int, x:LessonInput, user=Depends(auth)):
+    role(user, "teacher")
+    title = x.title.strip()
+    if not title:
+        raise HTTPException(422, "Lesson title is required")
+    with db() as c:
+        access(c, course_id, user)
+        lesson_id = c.execute(
+            "INSERT INTO lessons(course_id,title,created_by) VALUES (?,?,?)",
+            (course_id, title, user["id"]),
+        ).lastrowid
+        row = c.execute("SELECT * FROM lessons WHERE id=?", (lesson_id,)).fetchone()
+        return lesson_payload(row)
+
+@app.get("/api/v1/courses/{course_id}/lessons")
+def list_lessons(course_id:int, user=Depends(auth)):
+    with db() as c:
+        access(c, course_id, user)
+        rows = c.execute(
+            """
+            SELECT l.*, (SELECT COUNT(*) FROM tasks t WHERE t.lesson_id=l.id) AS task_count
+            FROM lessons l WHERE l.course_id=? ORDER BY l.id
+            """,
+            (course_id,),
+        ).fetchall()
+        items = []
+        for row in rows:
+            item = lesson_payload(row)
+            item["task_count"] = row["task_count"]
+            items.append(item)
+        return items
 
 @app.post("/api/v1/tasks/{task_id}/submissions")
 def submit(task_id:int,x:SubmissionInput,user=Depends(auth)):

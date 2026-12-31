@@ -1,4 +1,4 @@
-import tempfile, unittest
+import hashlib, secrets, sqlite3, tempfile, unittest
 from pathlib import Path
 from fastapi.testclient import TestClient
 import src.app as m
@@ -12,7 +12,7 @@ class SliceTests(unittest.TestCase):
         self.student=self.login("student","student-demo")
         self.outsider=self.login("student2","student2-demo")
         self.course=self.post("/courses",{"name":"Algorithms"},self.teacher).json()["id"]
-        self.task=self.post(f"/courses/{self.course}/tasks",{"title":"Try a sorting example"},self.teacher).json()["id"]
+        self.task=self.post(f"/courses/{self.course}/tasks",{"title":"Try a sorting example","deadline":"2026-12-31T23:59"},self.teacher).json()["id"]
     def tearDown(self):
         self.client.__exit__(None,None,None); self.temp.cleanup()
     def login(self,u,p):
@@ -45,7 +45,111 @@ class SliceTests(unittest.TestCase):
         path=f"/tasks/{self.task}/submissions"
         self.post(path,{"answer":"private","idempotency_key":"a"},self.student)
         self.assertEqual(self.get(path,self.outsider).json(),[])
+    def test_publish_task_with_lesson_and_deadline_visible_to_enrolled_student(self):
+        # 未加入课程：看不到任务
+        self.assertEqual(self.get(f"/courses/{self.course}/tasks", self.student).status_code, 403)
+        # 非教师不能发布
+        self.assertEqual(
+            self.post(f"/courses/{self.course}/tasks", {"title": "x", "deadline": "2026-12-31"}, self.student).status_code,
+            403,
+        )
+        # 空标题非法
+        self.assertEqual(
+            self.post(f"/courses/{self.course}/tasks", {"title": "", "deadline": "2026-12-31"}, self.teacher).status_code,
+            422,
+        )
+        # 教师可先创建课时，再在课时内带期限发布
+        lesson_resp = self.post(
+            f"/courses/{self.course}/lessons", {"title": "排序与查找"}, self.teacher
+        )
+        self.assertEqual(lesson_resp.status_code, 201)
+        lesson_id = lesson_resp.json()["id"]
+        resp = self.post(
+            f"/courses/{self.course}/tasks",
+            {"title": "作业一", "deadline": "2026-12-31T23:59", "lesson_id": lesson_id},
+            self.teacher,
+        )
+        self.assertEqual(resp.status_code, 201)
+        data = resp.json()
+        self.assertEqual(data["status"], "Published")
+        self.assertEqual(data["deadline"], "2026-12-31T23:59")
+        self.assertEqual(data["lesson_id"], lesson_id)
+        # 加入后学生可见且含期限、课时
+        self.join()
+        tasks = self.get(f"/courses/{self.course}/tasks", self.student).json()
+        self.assertEqual(len(tasks), 2)
+        titles = {t["title"]: t for t in tasks}
+        self.assertIn("作业一", titles)
+        self.assertEqual(titles["作业一"]["deadline"], "2026-12-31T23:59")
+        self.assertEqual(titles["作业一"]["lesson_id"], lesson_id)
+        self.assertEqual(titles["作业一"]["status"], "Published")
+        lessons = self.get(f"/courses/{self.course}/lessons", self.student).json()
+        self.assertEqual(
+            {item["id"] for item in lessons},
+            {lesson_id, titles["Try a sorting example"]["lesson_id"]},
+        )
+        self.assertIn("task_count", lessons[0])
+    def test_publish_rejects_bad_deadline_and_foreign_lesson(self):
+        self.assertEqual(
+            self.post(
+                f"/courses/{self.course}/tasks",
+                {"title": "坏期限", "deadline": "not-a-date"},
+                self.teacher,
+            ).status_code,
+            422,
+        )
+        other_course = self.post("/courses", {"name": "Other"}, self.teacher).json()["id"]
+        other_lesson = self.post(f"/courses/{other_course}/lessons", {"title": "Other lesson"}, self.teacher).json()["id"]
+        self.assertEqual(
+            self.post(
+                f"/courses/{self.course}/tasks",
+                {"title": "错课时", "lesson_id": other_lesson},
+                self.teacher,
+            ).status_code,
+            422,
+        )
+        self.assertEqual(self.post(f"/courses/{self.course}/lessons", {"title": "   "}, self.teacher).status_code, 422)
+        self.assertEqual(self.post(f"/courses/{self.course}/lessons", {"title": "x"}, self.student).status_code, 403)
     def test_health_and_ui(self):
         self.assertEqual(self.client.get("/health").json()["status"],"ok")
         self.assertIn("ClassFlow",self.client.get("/").text)
+
+
+class MigrationTests(unittest.TestCase):
+    def test_initialize_upgrades_first_slice_database(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old_db = m.DB
+            try:
+                m.DB = str(Path(tmp) / "legacy.db")
+                # First-slice schema (before deadline/lesson support), with one task.
+                c = sqlite3.connect(m.DB)
+                c.executescript(
+                    """
+                    CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, salt TEXT NOT NULL, password TEXT NOT NULL, role TEXT NOT NULL);
+                    CREATE TABLE sessions(token TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id));
+                    CREATE TABLE courses(id INTEGER PRIMARY KEY, name TEXT NOT NULL, teacher_id INTEGER NOT NULL REFERENCES users(id));
+                    CREATE TABLE enrollments(course_id INTEGER REFERENCES courses(id), student_id INTEGER REFERENCES users(id), PRIMARY KEY(course_id,student_id));
+                    CREATE TABLE tasks(id INTEGER PRIMARY KEY, course_id INTEGER NOT NULL REFERENCES courses(id), title TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'Published');
+                    CREATE TABLE submissions(id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id), student_id INTEGER NOT NULL REFERENCES users(id), answer TEXT NOT NULL, idem TEXT NOT NULL, attempt INTEGER NOT NULL, submitted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(task_id,student_id,idem), UNIQUE(task_id,student_id,attempt));
+                    """
+                )
+                salt = "legacy-salt"
+                digest = hashlib.pbkdf2_hmac("sha256", b"teacher-demo", salt.encode(), 120000).hex()
+                c.execute("INSERT INTO users(name,salt,password,role) VALUES (?,?,?,?)", ("teacher", salt, digest, "teacher"))
+                c.execute("INSERT INTO courses(name,teacher_id) VALUES (?,?)", ("Legacy", 1))
+                c.execute("INSERT INTO tasks(course_id,title) VALUES (?,?)", (1, "Old task"))
+                c.commit(); c.close()
+                m.initialize()
+                c = sqlite3.connect(m.DB); c.row_factory = sqlite3.Row
+                columns = {row["name"] for row in c.execute("PRAGMA table_info(tasks)")}
+                self.assertTrue({"deadline", "lesson_id"} <= columns)
+                task = c.execute("SELECT * FROM tasks WHERE id=1").fetchone()
+                self.assertIsNone(task["deadline"])
+                self.assertIsNotNone(task["lesson_id"])
+                lesson = c.execute("SELECT * FROM lessons WHERE id=?", (task["lesson_id"],)).fetchone()
+                self.assertEqual(lesson["title"], "默认课时")
+                c.close()
+            finally:
+                m.DB = old_db
+
 if __name__=="__main__": unittest.main()
