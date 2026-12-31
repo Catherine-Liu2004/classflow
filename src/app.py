@@ -1,6 +1,7 @@
 """AI-assisted demonstration slice. Synthetic data only; no production authentication."""
 import os, sqlite3, secrets, hashlib, hmac, json
 from contextlib import contextmanager, asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 from fastapi import FastAPI, HTTPException, Header, Depends
@@ -26,6 +27,34 @@ def db():
 def password_hash(password, salt):
     return hashlib.pbkdf2_hmac("sha256", password.encode(), salt.encode(), 120000).hex()
 
+def iso_timestamp(value):
+    """Normalize SQLite timestamps to explicit UTC ISO-8601 for archives."""
+    if not value:
+        return value
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return value
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+def get_or_create_default_lesson(c, course_id, created_by=None):
+    lesson = c.execute(
+        "SELECT * FROM lessons WHERE course_id=? AND title='默认课时' ORDER BY id LIMIT 1",
+        (course_id,),
+    ).fetchone()
+    if lesson:
+        return lesson
+    if created_by is None:
+        course = c.execute("SELECT teacher_id FROM courses WHERE id=?", (course_id,)).fetchone()
+        created_by = course["teacher_id"] if course else None
+    lesson_id = c.execute(
+        "INSERT INTO lessons(course_id,title,created_by) VALUES (?,?,?)",
+        (course_id, "默认课时", created_by),
+    ).lastrowid
+    return c.execute("SELECT * FROM lessons WHERE id=?", (lesson_id,)).fetchone()
+
 def initialize():
     with db() as c:
         c.execute("PRAGMA journal_mode=WAL")
@@ -33,8 +62,9 @@ def initialize():
         CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, salt TEXT NOT NULL, password TEXT NOT NULL, role TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id));
         CREATE TABLE IF NOT EXISTS courses(id INTEGER PRIMARY KEY, name TEXT NOT NULL, teacher_id INTEGER NOT NULL REFERENCES users(id));
+        CREATE TABLE IF NOT EXISTS lessons(id INTEGER PRIMARY KEY, course_id INTEGER NOT NULL REFERENCES courses(id), title TEXT NOT NULL, created_by INTEGER REFERENCES users(id), created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
         CREATE TABLE IF NOT EXISTS enrollments(course_id INTEGER REFERENCES courses(id), student_id INTEGER REFERENCES users(id), PRIMARY KEY(course_id,student_id));
-        CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY, course_id INTEGER NOT NULL REFERENCES courses(id), title TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'Published');
+        CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY, course_id INTEGER NOT NULL REFERENCES courses(id), lesson_id INTEGER REFERENCES lessons(id), title TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'Published');
         CREATE TABLE IF NOT EXISTS submissions(id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id), student_id INTEGER NOT NULL REFERENCES users(id), answer TEXT NOT NULL, idem TEXT NOT NULL, attempt INTEGER NOT NULL, submitted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(task_id,student_id,idem), UNIQUE(task_id,student_id,attempt));
         CREATE TABLE IF NOT EXISTS ai_configs(task_id INTEGER PRIMARY KEY REFERENCES tasks(id), enabled INTEGER NOT NULL DEFAULT 0, prompt TEXT NOT NULL DEFAULT '', scoring_rule TEXT NOT NULL DEFAULT '', version INTEGER NOT NULL DEFAULT 1, updated_by INTEGER REFERENCES users(id), updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
         CREATE TABLE IF NOT EXISTS ai_config_versions(id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id), version INTEGER NOT NULL, enabled INTEGER NOT NULL, prompt TEXT NOT NULL DEFAULT '', scoring_rule TEXT NOT NULL DEFAULT '', updated_by INTEGER REFERENCES users(id), updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(task_id, version));
@@ -44,6 +74,16 @@ def initialize():
         CREATE TABLE IF NOT EXISTS question_versions(id INTEGER PRIMARY KEY, question_id INTEGER NOT NULL REFERENCES questions(id), version INTEGER NOT NULL, content_json TEXT NOT NULL, knowledge_point TEXT NOT NULL, level TEXT NOT NULL, question_type TEXT NOT NULL, review_status TEXT NOT NULL DEFAULT 'Draft', publishable INTEGER NOT NULL DEFAULT 0, source_type TEXT NOT NULL DEFAULT 'mock', source_label TEXT NOT NULL DEFAULT 'Mock AI（模拟）', generation_batch_id INTEGER REFERENCES ai_generation_batches(id), source_question_id INTEGER REFERENCES questions(id), created_by INTEGER NOT NULL REFERENCES users(id), created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, reviewed_by INTEGER REFERENCES users(id), reviewed_at TEXT, review_comment TEXT, UNIQUE(question_id, version));
         CREATE INDEX IF NOT EXISTS idx_question_versions_batch ON question_versions(generation_batch_id);
         """)
+        # Lightweight migration for databases created before US-019 introduced lessons.
+        task_columns = {row["name"] for row in c.execute("PRAGMA table_info(tasks)")}
+        if "lesson_id" not in task_columns:
+            c.execute("ALTER TABLE tasks ADD COLUMN lesson_id INTEGER REFERENCES lessons(id)")
+        for task_course in c.execute("SELECT DISTINCT course_id FROM tasks WHERE lesson_id IS NULL").fetchall():
+            lesson = get_or_create_default_lesson(c, task_course["course_id"])
+            c.execute(
+                "UPDATE tasks SET lesson_id=? WHERE course_id=? AND lesson_id IS NULL",
+                (lesson["id"], task_course["course_id"]),
+            )
         # Lightweight migration for databases created before US-017 added version lineage.
         question_version_columns = {row["name"] for row in c.execute("PRAGMA table_info(question_versions)")}
         if "parent_version_id" not in question_version_columns:
@@ -93,8 +133,11 @@ class Login(BaseModel):
     password:str
 class CourseInput(BaseModel):
     name:str=Field(min_length=1,max_length=100)
+class LessonInput(BaseModel):
+    title:str=Field(min_length=1,max_length=200)
 class TaskInput(BaseModel):
     title:str=Field(min_length=1,max_length=200)
+    lesson_id:int|None=Field(default=None, ge=1)
 class SubmissionInput(BaseModel):
     answer:str=Field(min_length=1,max_length=10000)
     idempotency_key:str=Field(min_length=1,max_length=100)
@@ -146,6 +189,112 @@ def task_access(c, task_id, user):
     if not task: raise HTTPException(404,"Task not found")
     access(c,task["course_id"],user)
     return task
+
+def lesson_access(c, lesson_id, user):
+    lesson = c.execute("SELECT * FROM lessons WHERE id=?", (lesson_id,)).fetchone()
+    if not lesson:
+        raise HTTPException(404, "Lesson not found")
+    course = c.execute("SELECT * FROM courses WHERE id=?", (lesson["course_id"],)).fetchone()
+    if not course:
+        raise HTTPException(404, "Course not found")
+    if user["role"] != "teacher" or course["teacher_id"] != user["id"]:
+        raise HTTPException(403, "Lesson forbidden")
+    return lesson
+
+def lesson_payload(row) -> dict:
+    return {
+        "id": row["id"],
+        "course_id": row["course_id"],
+        "title": row["title"],
+        "created_by": row["created_by"],
+        "created_at": iso_timestamp(row["created_at"]),
+    }
+
+def student_ref(course_id: int, student_id: int) -> str:
+    """Stable pseudonymous student reference scoped to one course."""
+    salt = os.environ.get("CLASSFLOW_EXPORT_SALT", "classflow-synthetic-demo-salt")
+    digest = hmac.new(salt.encode(), f"{course_id}:{student_id}".encode(), hashlib.sha256).hexdigest()
+    return "stu_" + digest[:16]
+
+def build_lesson_process(c, lesson) -> dict:
+    course = c.execute(
+        "SELECT id,name,teacher_id FROM courses WHERE id=?", (lesson["course_id"],)
+    ).fetchone()
+    enrolled_ids = {
+        row["student_id"]
+        for row in c.execute(
+            "SELECT student_id FROM enrollments WHERE course_id=?", (course["id"],)
+        )
+    }
+    member_ids = set(enrolled_ids)
+    task_items = []
+    submission_count = 0
+    interaction_count = 0
+    for task in c.execute(
+        "SELECT id,title,status FROM tasks WHERE lesson_id=? ORDER BY id", (lesson["id"],)
+    ).fetchall():
+        submissions = []
+        for row in c.execute(
+            """
+            SELECT id,student_id,answer,attempt,submitted_at
+            FROM submissions WHERE task_id=? ORDER BY id
+            """,
+            (task["id"],),
+        ):
+            member_ids.add(row["student_id"])
+            submissions.append(
+                {
+                    "id": row["id"],
+                    "student_ref": student_ref(course["id"], row["student_id"]),
+                    "answer": row["answer"],
+                    "attempt": row["attempt"],
+                    "submitted_at": iso_timestamp(row["submitted_at"]),
+                    "source_type": "student",
+                    "source_label": "学生作答",
+                }
+            )
+        interactions = []
+        for row in ai_interaction_rows(c, task["id"]):
+            member_ids.add(row["student_id"])
+            item = dict(row)
+            item["student_ref"] = student_ref(course["id"], item.pop("student_id"))
+            for key in ("asked_at", "replied_at", "created_at"):
+                item[key] = iso_timestamp(item[key])
+            interactions.append(item)
+        submission_count += len(submissions)
+        interaction_count += len(interactions)
+        task_items.append(
+            {
+                "id": task["id"],
+                "title": task["title"],
+                "status": task["status"],
+                "source_type": "teacher",
+                "source_label": "教师创建",
+                "submissions": submissions,
+                "ai_interactions": interactions,
+            }
+        )
+    members = [
+        {
+            "student_ref": student_ref(course["id"], student_id),
+            "enrolled": student_id in enrolled_ids,
+        }
+        for student_id in member_ids
+    ]
+    members.sort(key=lambda item: item["student_ref"])
+    return {
+        "lesson": lesson_payload(lesson),
+        "course": {"id": course["id"], "name": course["name"]},
+        "generated_at": iso_timestamp(datetime.now(timezone.utc)),
+        "members": members,
+        "tasks": task_items,
+        "summary": {
+            "member_count": len(members),
+            "task_count": len(task_items),
+            "submission_count": submission_count,
+            "ai_interaction_count": interaction_count,
+        },
+    }
 
 def mock_ai_hint(prompt: str, teacher_prompt: str = "") -> str:
     """Mock AI adapter. Clearly marked as simulated; not a real model call."""
@@ -411,19 +560,84 @@ def list_courses(user=Depends(auth)):
             rows=c.execute("SELECT c.id,c.name FROM courses c JOIN enrollments e ON c.id=e.course_id WHERE e.student_id=?",(user["id"],))
         return [dict(r) for r in rows]
 
+@app.post("/api/v1/courses/{course_id}/lessons", status_code=201)
+def create_lesson(course_id:int, x:LessonInput, user=Depends(auth)):
+    role(user,"teacher")
+    title = x.title.strip()
+    if not title:
+        raise HTTPException(422, "Lesson title is required")
+    with db() as c:
+        access(c, course_id, user)
+        n = c.execute(
+            "INSERT INTO lessons(course_id,title,created_by) VALUES (?,?,?)",
+            (course_id, title, user["id"]),
+        ).lastrowid
+        row = c.execute("SELECT * FROM lessons WHERE id=?", (n,)).fetchone()
+        return lesson_payload(row)
+
+@app.get("/api/v1/courses/{course_id}/lessons")
+def list_lessons(course_id:int, user=Depends(auth)):
+    with db() as c:
+        access(c, course_id, user)
+        rows = c.execute(
+            """
+            SELECT l.*, (SELECT COUNT(*) FROM tasks t WHERE t.lesson_id=l.id) AS task_count
+            FROM lessons l WHERE l.course_id=? ORDER BY l.id
+            """,
+            (course_id,),
+        )
+        items = []
+        for row in rows:
+            item = lesson_payload(row)
+            item["task_count"] = row["task_count"]
+            items.append(item)
+        return items
+
+@app.post("/api/v1/lessons/{lesson_id}/activities", status_code=201)
+def create_activity(lesson_id:int, x:TaskInput, user=Depends(auth)):
+    role(user,"teacher")
+    with db() as c:
+        lesson = lesson_access(c, lesson_id, user)
+        n = c.execute(
+            "INSERT INTO tasks(course_id,lesson_id,title) VALUES (?,?,?)",
+            (lesson["course_id"], lesson["id"], x.title),
+        ).lastrowid
+        return {
+            "id": n,
+            "activity_id": n,
+            "course_id": lesson["course_id"],
+            "lesson_id": lesson["id"],
+            "title": x.title,
+            "status": "Published",
+        }
+
 @app.post("/api/v1/courses/{course_id}/tasks",status_code=201)
 def publish(course_id:int,x:TaskInput,user=Depends(auth)):
     role(user,"teacher")
     with db() as c:
         access(c,course_id,user)
-        n=c.execute("INSERT INTO tasks(course_id,title) VALUES (?,?)",(course_id,x.title)).lastrowid
-        return {"id":n,"title":x.title,"status":"Published"}
+        if x.lesson_id is not None:
+            lesson = lesson_access(c, x.lesson_id, user)
+            if lesson["course_id"] != course_id:
+                raise HTTPException(422, "Lesson does not belong to course")
+        else:
+            lesson = get_or_create_default_lesson(c, course_id, user["id"])
+        n=c.execute("INSERT INTO tasks(course_id,lesson_id,title) VALUES (?,?,?)",(course_id,lesson["id"],x.title)).lastrowid
+        return {"id":n,"title":x.title,"status":"Published","lesson_id":lesson["id"]}
 
 @app.get("/api/v1/courses/{course_id}/tasks")
 def tasks(course_id:int,user=Depends(auth)):
     with db() as c:
         access(c,course_id,user)
-        return [dict(r) for r in c.execute("SELECT id,title,status FROM tasks WHERE course_id=? AND status='Published'",(course_id,))]
+        return [dict(r) for r in c.execute("SELECT id,lesson_id,title,status FROM tasks WHERE course_id=? AND status='Published'",(course_id,))]
+
+@app.get("/api/v1/lessons/{lesson_id}/process")
+def lesson_process(lesson_id:int, user=Depends(auth)):
+    role(user,"teacher")
+    with db() as c:
+        c.execute("BEGIN")
+        lesson = lesson_access(c, lesson_id, user)
+        return build_lesson_process(c, lesson)
 
 @app.post("/api/v1/tasks/{task_id}/submissions")
 def submit(task_id:int,x:SubmissionInput,user=Depends(auth)):
