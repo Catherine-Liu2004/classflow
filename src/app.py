@@ -1,5 +1,5 @@
 """AI-assisted demonstration slice. Synthetic data only; no production authentication."""
-import os, sqlite3, secrets, hashlib, hmac, asyncio
+import os, sqlite3, secrets, hashlib, hmac, asyncio, json
 from contextlib import contextmanager, asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -54,6 +54,8 @@ def initialize():
         CREATE TABLE IF NOT EXISTS enrollments(course_id INTEGER REFERENCES courses(id), student_id INTEGER REFERENCES users(id), PRIMARY KEY(course_id,student_id));
         CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY, course_id INTEGER NOT NULL REFERENCES courses(id), lesson_id INTEGER REFERENCES lessons(id), title TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'Published', deadline TEXT);
         CREATE TABLE IF NOT EXISTS submissions(id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id), student_id INTEGER NOT NULL REFERENCES users(id), answer TEXT NOT NULL, idem TEXT NOT NULL, attempt INTEGER NOT NULL, submitted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(task_id,student_id,idem), UNIQUE(task_id,student_id,attempt));
+        CREATE TABLE IF NOT EXISTS grading_records(id INTEGER PRIMARY KEY, submission_id INTEGER NOT NULL REFERENCES submissions(id), teacher_id INTEGER NOT NULL REFERENCES users(id), feedback TEXT NOT NULL, score REAL, error_tags TEXT NOT NULL DEFAULT '[]', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+        CREATE INDEX IF NOT EXISTS idx_grading_records_submission ON grading_records(submission_id);
         """)
         # Lightweight migrations keep a database created by the first slice usable.
         task_columns = {row["name"] for row in c.execute("PRAGMA table_info(tasks)")}
@@ -108,6 +110,34 @@ class TaskInput(BaseModel):
 class SubmissionInput(BaseModel):
     answer:str=Field(min_length=1,max_length=10000)
     idempotency_key:str=Field(min_length=1,max_length=100)
+class FeedbackInput(BaseModel):
+    feedback:str=Field(min_length=1,max_length=2000)
+    score:float|None=Field(default=None,ge=0,le=100)
+    error_tags:list[str]=Field(default_factory=list,max_length=20)
+
+    @field_validator("feedback")
+    @classmethod
+    def feedback_must_have_text(cls, value):
+        value = value.strip()
+        if not value:
+            raise ValueError("feedback must not be blank")
+        return value
+
+    @field_validator("error_tags")
+    @classmethod
+    def clean_error_tags(cls, value):
+        cleaned = []
+        for tag in value:
+            tag = tag.strip()
+            if not tag:
+                raise ValueError("error tags must not be blank")
+            if len(tag) > 50:
+                raise ValueError("each error tag must be at most 50 characters")
+            if tag not in cleaned:
+                cleaned.append(tag)
+        if len(cleaned) > 20:
+            raise ValueError("at most 20 error tags are allowed")
+        return cleaned
 
 def user_for_token(token: str | None):
     if not token:
@@ -374,6 +404,11 @@ def progress_snapshot(task_id: int, user: dict) -> dict:
             "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         }
 
+def feedback_payload(row) -> dict:
+    item = dict(row)
+    item["error_tags"] = json.loads(item["error_tags"] or "[]")
+    return item
+
 @app.get("/api/v1/tasks/{task_id}/students/{student_id}/submissions")
 def student_submission_detail(task_id:int, student_id:int, user=Depends(auth)):
     role(user, "teacher")
@@ -400,6 +435,19 @@ def student_submission_detail(task_id:int, student_id:int, user=Depends(auth)):
         ).fetchall()
         if not rows:
             raise HTTPException(404, "No submissions found for this student")
+        submissions = []
+        for row in rows:
+            item = dict(row)
+            feedback_rows = c.execute(
+                """
+                SELECT id, submission_id, teacher_id, feedback, score, error_tags,
+                       created_at AS published_at
+                FROM grading_records WHERE submission_id=? ORDER BY id
+                """,
+                (row["id"],),
+            ).fetchall()
+            item["feedback"] = [feedback_payload(feedback) for feedback in feedback_rows]
+            submissions.append(item)
         return {
             "task_id": task["id"],
             "task_title": task["title"],
@@ -407,8 +455,52 @@ def student_submission_detail(task_id:int, student_id:int, user=Depends(auth)):
             "student_id": student["id"],
             "student_name": student["name"],
             "total_attempts": len(rows),
-            "submissions": [dict(row) for row in rows],
+            "submissions": submissions,
         }
+
+@app.post("/api/v1/submissions/{submission_id}/feedback", status_code=201)
+def publish_feedback(submission_id:int, x:FeedbackInput, user=Depends(auth)):
+    role(user, "teacher")
+    with db() as c:
+        submission = c.execute(
+            """
+            SELECT s.id, s.task_id, s.student_id, t.course_id
+            FROM submissions s JOIN tasks t ON t.id=s.task_id WHERE s.id=?
+            """,
+            (submission_id,),
+        ).fetchone()
+        if not submission:
+            raise HTTPException(404, "Submission not found")
+        access(c, submission["course_id"], user)
+        feedback_id = c.execute(
+            """
+            INSERT INTO grading_records(submission_id,teacher_id,feedback,score,error_tags)
+            VALUES (?,?,?,?,?)
+            """,
+            (
+                submission_id,
+                user["id"],
+                x.feedback,
+                x.score,
+                json.dumps(x.error_tags, ensure_ascii=False),
+            ),
+        ).lastrowid
+        row = c.execute(
+            """
+            SELECT id, submission_id, teacher_id, feedback, score, error_tags,
+                   created_at AS published_at
+            FROM grading_records WHERE id=?
+            """,
+            (feedback_id,),
+        ).fetchone()
+        result = feedback_payload(row)
+        result.update(
+            {
+                "task_id": submission["task_id"],
+                "student_id": submission["student_id"],
+            }
+        )
+        return result
 
 @app.get("/api/v1/tasks/{task_id}/progress")
 def progress(task_id:int,user=Depends(auth)):
