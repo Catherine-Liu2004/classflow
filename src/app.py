@@ -1,7 +1,8 @@
 """AI-assisted demonstration slice. Synthetic data only; no production authentication."""
-import os, sqlite3, secrets, hashlib, hmac
+import os, sqlite3, secrets, hashlib, hmac, json
 from contextlib import contextmanager, asynccontextmanager
 from pathlib import Path
+from typing import Literal
 from fastapi import FastAPI, HTTPException, Header, Depends
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
@@ -38,6 +39,10 @@ def initialize():
         CREATE TABLE IF NOT EXISTS ai_configs(task_id INTEGER PRIMARY KEY REFERENCES tasks(id), enabled INTEGER NOT NULL DEFAULT 0, prompt TEXT NOT NULL DEFAULT '', scoring_rule TEXT NOT NULL DEFAULT '', version INTEGER NOT NULL DEFAULT 1, updated_by INTEGER REFERENCES users(id), updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
         CREATE TABLE IF NOT EXISTS ai_config_versions(id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id), version INTEGER NOT NULL, enabled INTEGER NOT NULL, prompt TEXT NOT NULL DEFAULT '', scoring_rule TEXT NOT NULL DEFAULT '', updated_by INTEGER REFERENCES users(id), updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(task_id, version));
         CREATE TABLE IF NOT EXISTS ai_interactions(id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id), student_id INTEGER NOT NULL REFERENCES users(id), prompt TEXT NOT NULL, response TEXT, status TEXT NOT NULL, source_type TEXT NOT NULL DEFAULT 'mock', ai_config_version INTEGER, asked_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, replied_at TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+        CREATE TABLE IF NOT EXISTS questions(id INTEGER PRIMARY KEY, course_id INTEGER NOT NULL REFERENCES courses(id), created_by INTEGER NOT NULL REFERENCES users(id), created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+        CREATE TABLE IF NOT EXISTS ai_generation_batches(id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id), course_id INTEGER NOT NULL REFERENCES courses(id), teacher_id INTEGER NOT NULL REFERENCES users(id), knowledge_point TEXT NOT NULL, level TEXT NOT NULL, count INTEGER NOT NULL, question_type TEXT NOT NULL, source_question_id INTEGER REFERENCES questions(id), request_id TEXT, status TEXT NOT NULL, error_message TEXT, source_type TEXT NOT NULL DEFAULT 'mock', source_label TEXT NOT NULL DEFAULT 'Mock AI（模拟）', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, completed_at TEXT, UNIQUE(task_id, teacher_id, request_id));
+        CREATE TABLE IF NOT EXISTS question_versions(id INTEGER PRIMARY KEY, question_id INTEGER NOT NULL REFERENCES questions(id), version INTEGER NOT NULL, content_json TEXT NOT NULL, knowledge_point TEXT NOT NULL, level TEXT NOT NULL, question_type TEXT NOT NULL, review_status TEXT NOT NULL DEFAULT 'Draft', publishable INTEGER NOT NULL DEFAULT 0, source_type TEXT NOT NULL DEFAULT 'mock', source_label TEXT NOT NULL DEFAULT 'Mock AI（模拟）', generation_batch_id INTEGER REFERENCES ai_generation_batches(id), source_question_id INTEGER REFERENCES questions(id), created_by INTEGER NOT NULL REFERENCES users(id), created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, reviewed_by INTEGER REFERENCES users(id), reviewed_at TEXT, review_comment TEXT, UNIQUE(question_id, version));
+        CREATE INDEX IF NOT EXISTS idx_question_versions_batch ON question_versions(generation_batch_id);
         """)
         # Lightweight migration for databases created before US-088 added versioned AI rules.
         config_columns = {row["name"] for row in c.execute("PRAGMA table_info(ai_configs)")}
@@ -97,6 +102,13 @@ class AIConfigInput(BaseModel):
 class HintInput(BaseModel):
     prompt: str = Field(min_length=1, max_length=2000)
     request_id: str = Field(min_length=1, max_length=100)
+class VariantInput(BaseModel):
+    knowledge_point: str = Field(min_length=1, max_length=200)
+    level: Literal["easy", "medium", "hard"] = "medium"
+    count: int = Field(ge=1, le=10)
+    question_type: Literal["single_choice", "short_answer"] = "single_choice"
+    source_question_id: int | None = None
+    request_id: str | None = Field(default=None, min_length=1, max_length=100)
 
 def auth(authorization: str | None=Header(default=None)):
     if not authorization or not authorization.startswith("Bearer "): raise HTTPException(401,"Authentication required")
@@ -126,6 +138,52 @@ def mock_ai_hint(prompt: str, teacher_prompt: str = "") -> str:
     if teacher_prompt:
         return f"[AI-MOCK] 提示（教师规则：{teacher_prompt}）：请先回顾任务要求，再分步检查你的思路。你的问题：{prompt}"
     return f"[AI-MOCK] 提示：请先回顾任务要求，再分步检查你的思路。你的问题：{prompt}"
+
+LEVEL_LABELS = {"easy": "基础", "medium": "进阶", "hard": "挑战"}
+
+def mock_ai_variants(knowledge_point: str, level: str, count: int, question_type: str, source_question_id: int | None = None) -> list[dict]:
+    """Mock AI adapter for variant generation. Returns unpersisted draft contents."""
+    variants = []
+    reference = f"（参考原题 #{source_question_id}）" if source_question_id is not None else ""
+    level_label = LEVEL_LABELS[level]
+    for index in range(1, count + 1):
+        label = f"[Mock 变式 {index}]"
+        if question_type == "single_choice":
+            correct_index = (index - 1) % 4
+            correct_text = f"结合「{knowledge_point}」的条件逐步推导"
+            distractors = [
+                "只记忆结论，不分析题目条件",
+                "忽略题目约束，直接猜测答案",
+                "只写出结果，不说明任何理由",
+            ]
+            options = []
+            distractor_index = 0
+            for position in range(4):
+                if position == correct_index:
+                    text = correct_text
+                else:
+                    text = distractors[distractor_index]
+                    distractor_index += 1
+                options.append(f"{'ABCD'[position]}. {text}")
+            variants.append(
+                {
+                    "generated_label": label,
+                    "stem": f"{label} 在「{knowledge_point}」（{level_label}）学习中，哪种做法最合适？{reference}",
+                    "options": options,
+                    "answer": "ABCD"[correct_index],
+                    "explanation": f"应结合「{knowledge_point}」的条件逐步推导，而不是死记或猜测。",
+                }
+            )
+        else:
+            variants.append(
+                {
+                    "generated_label": label,
+                    "stem": f"{label} 请解释「{knowledge_point}」（{level_label}）的关键条件，并给出一个应用例子。{reference}",
+                    "reference_answer": f"能准确说明「{knowledge_point}」的关键条件，并结合一个具体例子进行分析。",
+                    "explanation": "参考评分要点：概念准确、条件完整、例子贴合。",
+                }
+            )
+    return variants
 
 AI_SOURCE_LABELS = {"mock": "Mock AI（模拟）"}
 
@@ -163,6 +221,60 @@ def ai_interaction_rows(c, activity_id: int, student_id: int | None = None):
         item["source_label"] = ai_source_label(item["source_type"])
         rows.append(item)
     return rows
+
+def question_version_payload(row) -> dict:
+    return {
+        "question_id": row["question_id"],
+        "version": row["version"],
+        "content": json.loads(row["content_json"]),
+        "knowledge_point": row["knowledge_point"],
+        "level": row["level"],
+        "question_type": row["question_type"],
+        "review_status": row["review_status"],
+        "publishable": bool(row["publishable"]),
+        "source_type": row["source_type"],
+        "source_label": row["source_label"],
+        "ai_generated": row["source_type"] == "mock",
+        "generation_batch_id": row["generation_batch_id"],
+        "source_question_id": row["source_question_id"],
+        "created_by": row["created_by"],
+        "created_at": row["created_at"],
+        "reviewed_by": row["reviewed_by"],
+        "reviewed_at": row["reviewed_at"],
+        "review_comment": row["review_comment"],
+    }
+
+def variant_batch_payload(c, batch, replayed: bool = False) -> dict:
+    drafts = [
+        question_version_payload(row)
+        for row in c.execute(
+            "SELECT * FROM question_versions WHERE generation_batch_id=? ORDER BY id",
+            (batch["id"],),
+        )
+    ]
+    return {
+        "batch_id": batch["id"],
+        "task_id": batch["task_id"],
+        "activity_id": batch["task_id"],
+        "status": batch["status"],
+        "params": {
+            "knowledge_point": batch["knowledge_point"],
+            "level": batch["level"],
+            "count": batch["count"],
+            "question_type": batch["question_type"],
+            "source_question_id": batch["source_question_id"],
+        },
+        "request_id": batch["request_id"],
+        "source_type": batch["source_type"],
+        "source_label": batch["source_label"],
+        "review_required": True,
+        "auto_published": False,
+        "error": batch["error_message"],
+        "created_at": batch["created_at"],
+        "completed_at": batch["completed_at"],
+        "drafts": drafts,
+        "replayed": replayed,
+    }
 
 @app.get("/health")
 def health(): return {"status":"ok","mode":"synthetic-demo"}
@@ -321,6 +433,141 @@ def list_ai_config_versions(activity_id:int, user=Depends(auth)):
             (activity_id,),
         )
         return [ai_config_payload(row) for row in rows]
+
+@app.post("/api/v1/activities/{activity_id}/variants", status_code=201)
+def generate_variants(activity_id:int, x:VariantInput, user=Depends(auth)):
+    role(user,"teacher")
+    knowledge_point = x.knowledge_point.strip()
+    if not knowledge_point:
+        raise HTTPException(422, "Knowledge point is required")
+    with db() as c:
+        task = task_access(c, activity_id, user)
+        if x.source_question_id is not None:
+            source = c.execute(
+                "SELECT id FROM questions WHERE id=? AND course_id=?",
+                (x.source_question_id, task["course_id"]),
+            ).fetchone()
+            if not source:
+                raise HTTPException(404, "Source question not found")
+        if x.request_id:
+            existing = c.execute(
+                "SELECT * FROM ai_generation_batches WHERE task_id=? AND teacher_id=? AND request_id=?",
+                (activity_id, user["id"], x.request_id),
+            ).fetchone()
+            if existing:
+                same_params = (
+                    existing["knowledge_point"] == knowledge_point
+                    and existing["level"] == x.level
+                    and existing["count"] == x.count
+                    and existing["question_type"] == x.question_type
+                    and existing["source_question_id"] == x.source_question_id
+                )
+                if not same_params:
+                    raise HTTPException(409, "request_id reused with different parameters")
+                if existing["status"] == "Completed":
+                    return variant_batch_payload(c, existing, replayed=True)
+                if existing["status"] == "Failed":
+                    raise HTTPException(503, "AI generation previously failed; use a new request_id to retry")
+                raise HTTPException(409, "Generation is already in progress")
+        try:
+            batch_id = c.execute(
+                """
+                INSERT INTO ai_generation_batches(
+                    task_id, course_id, teacher_id, knowledge_point, level, count,
+                    question_type, source_question_id, request_id, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    activity_id, task["course_id"], user["id"], knowledge_point, x.level,
+                    x.count, x.question_type, x.source_question_id, x.request_id, "Pending",
+                ),
+            ).lastrowid
+        except sqlite3.IntegrityError:
+            raise HTTPException(409, "Duplicate generation request")
+    try:
+        drafts = mock_ai_variants(
+            knowledge_point, x.level, x.count, x.question_type, x.source_question_id
+        )
+        if not isinstance(drafts, list) or len(drafts) < x.count:
+            raise ValueError("AI adapter returned insufficient variants")
+        drafts = drafts[: x.count]
+        with db() as c:
+            for content in drafts:
+                if not isinstance(content, dict) or not content.get("stem"):
+                    raise ValueError("AI adapter returned malformed question content")
+                question_id = c.execute(
+                    "INSERT INTO questions(course_id, created_by) VALUES (?, ?)",
+                    (task["course_id"], user["id"]),
+                ).lastrowid
+                c.execute(
+                    """
+                    INSERT INTO question_versions(
+                        question_id, version, content_json, knowledge_point, level, question_type,
+                        review_status, publishable, source_type, source_label, generation_batch_id,
+                        source_question_id, created_by
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        question_id, 1, json.dumps(content, ensure_ascii=False), knowledge_point,
+                        x.level, x.question_type, "Draft", 0, "mock", ai_source_label("mock"),
+                        batch_id, x.source_question_id, user["id"],
+                    ),
+                )
+            c.execute(
+                "UPDATE ai_generation_batches SET status='Completed', completed_at=CURRENT_TIMESTAMP WHERE id=?",
+                (batch_id,),
+            )
+            batch = c.execute(
+                "SELECT * FROM ai_generation_batches WHERE id=?", (batch_id,)
+            ).fetchone()
+            return variant_batch_payload(c, batch)
+    except Exception as exc:
+        with db() as c:
+            c.execute(
+                "UPDATE ai_generation_batches SET status='Failed', error_message=?, completed_at=CURRENT_TIMESTAMP WHERE id=?",
+                (f"{type(exc).__name__}: {exc}"[:500], batch_id),
+            )
+        raise HTTPException(503, "AI variant generation unavailable")
+
+@app.get("/api/v1/activities/{activity_id}/variants")
+def list_variant_batches(activity_id:int, user=Depends(auth)):
+    role(user,"teacher")
+    with db() as c:
+        task_access(c, activity_id, user)
+        rows = c.execute(
+            "SELECT * FROM ai_generation_batches WHERE task_id=? ORDER BY id DESC",
+            (activity_id,),
+        ).fetchall()
+        return [variant_batch_payload(c, row) for row in rows]
+
+@app.get("/api/v1/activities/{activity_id}/variants/{batch_id}")
+def get_variant_batch(activity_id:int, batch_id:int, user=Depends(auth)):
+    role(user,"teacher")
+    with db() as c:
+        task_access(c, activity_id, user)
+        row = c.execute(
+            "SELECT * FROM ai_generation_batches WHERE id=? AND task_id=?",
+            (batch_id, activity_id),
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, "Generation batch not found")
+        return variant_batch_payload(c, row)
+
+@app.get("/api/v1/courses/{course_id}/question-bank")
+def question_bank(course_id:int, user=Depends(auth)):
+    role(user,"teacher")
+    with db() as c:
+        access(c, course_id, user)
+        rows = c.execute(
+            """
+            SELECT qv.* FROM question_versions qv
+            JOIN questions q ON q.id=qv.question_id
+            WHERE q.course_id=? AND qv.publishable=1 AND qv.review_status='Approved'
+            ORDER BY qv.id
+            """,
+            (course_id,),
+        ).fetchall()
+        return [question_version_payload(row) for row in rows]
 
 @app.post("/api/v1/activities/{activity_id}/hints")
 def request_hint(activity_id:int, x:HintInput, user=Depends(auth)):
