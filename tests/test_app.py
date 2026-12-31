@@ -45,6 +45,42 @@ class SliceTests(unittest.TestCase):
         path=f"/tasks/{self.task}/submissions"
         self.post(path,{"answer":"private","idempotency_key":"a"},self.student)
         self.assertEqual(self.get(path,self.outsider).json(),[])
+    def test_student_pending_tasks_only_authorized_courses(self):
+        # Before joining, neither the per-course list nor the cross-course list leaks tasks.
+        self.assertEqual(self.get(f"/courses/{self.course}/tasks", self.student).status_code, 403)
+        self.assertEqual(self.get("/student/tasks", self.student).json(), [])
+        self.join()
+        # A second course owned by the same teacher is not visible before enrollment.
+        other_course = self.post("/courses", {"name": "Databases"}, self.teacher).json()["id"]
+        other_task = self.post(
+            f"/courses/{other_course}/tasks",
+            {"title": "Indexes", "deadline": "2027-01-01T08:00:00Z"},
+            self.teacher,
+        ).json()["id"]
+        rows = self.get("/student/tasks", self.student).json()
+        self.assertEqual([row["task_id"] for row in rows], [self.task])
+        row = rows[0]
+        self.assertEqual(row["title"], "Try a sorting example")
+        self.assertEqual(row["status"], "Published")
+        self.assertEqual(row["course_id"], self.course)
+        self.assertEqual(row["course_name"], "Algorithms")
+        self.assertEqual(row["deadline"], "2026-12-31T23:59")
+        self.assertIsNotNone(row["lesson_id"])
+        self.assertEqual(row["lesson_title"], "默认课时")
+        # Joining the second course reveals only that course's published task as well.
+        self.assertEqual(self.post(f"/courses/{other_course}/join", {}, self.student).status_code, 200)
+        self.assertEqual(
+            [item["task_id"] for item in self.get("/student/tasks", self.student).json()],
+            [self.task, other_task],
+        )
+        # Another student without enrollments gets an empty list, and teachers cannot use this endpoint.
+        self.assertEqual(self.get("/student/tasks", self.outsider).json(), [])
+        self.assertEqual(self.get("/student/tasks", self.teacher).status_code, 403)
+        # A task that is not Published (inserted directly for this negative case) stays hidden.
+        c = sqlite3.connect(m.DB)
+        c.execute("INSERT INTO tasks(course_id,title,status,lesson_id) VALUES (?,?,?,?)", (self.course, "Hidden draft", "Draft", row["lesson_id"]))
+        c.commit(); c.close()
+        self.assertEqual([item["task_id"] for item in self.get("/student/tasks", self.student).json()], [self.task, other_task])
     def test_publish_task_with_lesson_and_deadline_visible_to_enrolled_student(self):
         # 未加入课程：看不到任务
         self.assertEqual(self.get(f"/courses/{self.course}/tasks", self.student).status_code, 403)

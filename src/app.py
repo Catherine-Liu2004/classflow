@@ -177,6 +177,27 @@ def list_courses(user=Depends(auth)):
             rows=c.execute("SELECT c.id,c.name FROM courses c JOIN enrollments e ON c.id=e.course_id WHERE e.student_id=?",(user["id"],))
         return [dict(r) for r in rows]
 
+@app.get("/api/v1/student/tasks")
+def student_tasks(user=Depends(auth)):
+    """Published tasks in the courses the current student has joined."""
+    role(user, "student")
+    with db() as c:
+        rows = c.execute(
+            """
+            SELECT t.id AS task_id, t.title, t.status, t.deadline,
+                   t.lesson_id, l.title AS lesson_title,
+                   c.id AS course_id, c.name AS course_name
+            FROM tasks t
+            JOIN courses c ON c.id = t.course_id
+            LEFT JOIN lessons l ON l.id = t.lesson_id
+            JOIN enrollments e ON e.course_id = c.id
+            WHERE e.student_id = ? AND t.status = 'Published'
+            ORDER BY c.id, t.id
+            """,
+            (user["id"],),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
 @app.post("/api/v1/courses/{course_id}/tasks",status_code=201)
 def publish(course_id:int,x:TaskInput,user=Depends(auth)):
     role(user,"teacher")
