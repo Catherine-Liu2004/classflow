@@ -68,6 +68,8 @@ def initialize():
         CREATE TABLE IF NOT EXISTS offline_grade_imports(id INTEGER PRIMARY KEY, course_id INTEGER NOT NULL REFERENCES courses(id), teacher_id INTEGER NOT NULL REFERENCES users(id), template_version TEXT NOT NULL, row_count INTEGER NOT NULL, filename TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
         CREATE TABLE IF NOT EXISTS offline_grades(id INTEGER PRIMARY KEY, import_id INTEGER NOT NULL REFERENCES offline_grade_imports(id), course_id INTEGER NOT NULL REFERENCES courses(id), student_id INTEGER NOT NULL REFERENCES users(id), knowledge_point_id INTEGER NOT NULL REFERENCES knowledge_points(id), score REAL NOT NULL, source_type TEXT NOT NULL DEFAULT 'offline_import', source_label TEXT NOT NULL DEFAULT '线下作业成绩（教师导入）', imported_by INTEGER NOT NULL REFERENCES users(id), imported_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
         CREATE INDEX IF NOT EXISTS idx_offline_grades_course_student ON offline_grades(course_id,student_id,knowledge_point_id);
+        CREATE TABLE IF NOT EXISTS self_assessments(id INTEGER PRIMARY KEY, lesson_id INTEGER NOT NULL REFERENCES lessons(id), student_id INTEGER NOT NULL REFERENCES users(id), content TEXT NOT NULL, submitted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+        CREATE INDEX IF NOT EXISTS idx_self_assessments_lesson_student ON self_assessments(lesson_id,student_id,submitted_at);
         """)
         # Lightweight migrations keep a database created by the first slice usable.
         task_columns = {row["name"] for row in c.execute("PRAGMA table_info(tasks)")}
@@ -177,6 +179,16 @@ class OfflineGradeImport(BaseModel):
     model_config = ConfigDict(extra="forbid")
     template_version:Literal["offline-grades-v1"]
     rows:list[OfflineGradeRow]=Field(min_length=1,max_length=1000)
+class SelfAssessmentInput(BaseModel):
+    content:str=Field(min_length=1,max_length=5000)
+
+    @field_validator("content")
+    @classmethod
+    def content_must_have_text(cls, value):
+        value = value.strip()
+        if not value:
+            raise ValueError("self-assessment content must not be blank")
+        return value
 
 def user_for_token(token: str | None):
     if not token:
@@ -352,6 +364,45 @@ def list_lessons(course_id:int, user=Depends(auth)):
             item["task_count"] = row["task_count"]
             items.append(item)
         return items
+
+@app.post("/api/v1/lessons/{lesson_id}/self-assessments", status_code=201)
+def submit_self_assessment(lesson_id:int, x:SelfAssessmentInput, user=Depends(auth)):
+    role(user, "student")
+    with db() as c:
+        lesson = c.execute("SELECT * FROM lessons WHERE id=?", (lesson_id,)).fetchone()
+        if not lesson:
+            raise HTTPException(404, "Lesson not found")
+        access(c, lesson["course_id"], user)
+        assessment_id = c.execute(
+            "INSERT INTO self_assessments(lesson_id,student_id,content) VALUES (?,?,?)",
+            (lesson_id, user["id"], x.content),
+        ).lastrowid
+        row = c.execute(
+            "SELECT id,lesson_id,student_id,content,submitted_at FROM self_assessments WHERE id=?",
+            (assessment_id,),
+        ).fetchone()
+        result = dict(row)
+        result["course_id"] = lesson["course_id"]
+        return result
+
+@app.get("/api/v1/lessons/{lesson_id}/self-assessments")
+def list_self_assessments(lesson_id:int, user=Depends(auth)):
+    with db() as c:
+        lesson = c.execute("SELECT * FROM lessons WHERE id=?", (lesson_id,)).fetchone()
+        if not lesson:
+            raise HTTPException(404, "Lesson not found")
+        access(c, lesson["course_id"], user)
+        sql = """
+            SELECT sa.id, sa.lesson_id, sa.student_id, sa.content, sa.submitted_at
+            FROM self_assessments sa WHERE sa.lesson_id=?
+        """
+        params = [lesson_id]
+        if user["role"] == "student":
+            sql += " AND sa.student_id=?"
+            params.append(user["id"])
+        sql += " ORDER BY sa.submitted_at DESC, sa.id DESC"
+        rows = c.execute(sql, params).fetchall()
+        return [dict(row) for row in rows]
 
 @app.post("/api/v1/tasks/{task_id}/submissions")
 def submit(task_id:int,x:SubmissionInput,user=Depends(auth)):
