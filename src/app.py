@@ -8,10 +8,11 @@ from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field, field_validator
 
 DB = os.environ.get("CLASSFLOW_DB", "classflow-demo.db")
+DB_TIMEOUT = float(os.environ.get("CLASSFLOW_DB_TIMEOUT", "15"))
 
 @contextmanager
 def db():
-    c = sqlite3.connect(DB, timeout=5)
+    c = sqlite3.connect(DB, timeout=DB_TIMEOUT)
     c.row_factory = sqlite3.Row
     c.execute("PRAGMA foreign_keys=ON")
     try:
@@ -56,6 +57,9 @@ def initialize():
         CREATE TABLE IF NOT EXISTS submissions(id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id), student_id INTEGER NOT NULL REFERENCES users(id), answer TEXT NOT NULL, idem TEXT NOT NULL, attempt INTEGER NOT NULL, submitted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(task_id,student_id,idem), UNIQUE(task_id,student_id,attempt));
         CREATE TABLE IF NOT EXISTS grading_records(id INTEGER PRIMARY KEY, submission_id INTEGER NOT NULL REFERENCES submissions(id), teacher_id INTEGER NOT NULL REFERENCES users(id), feedback TEXT NOT NULL, score REAL, error_tags TEXT NOT NULL DEFAULT '[]', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
         CREATE INDEX IF NOT EXISTS idx_grading_records_submission ON grading_records(submission_id);
+        CREATE INDEX IF NOT EXISTS idx_tasks_course_status ON tasks(course_id,status);
+        CREATE INDEX IF NOT EXISTS idx_submissions_task_student_time ON submissions(task_id,student_id,submitted_at);
+        CREATE INDEX IF NOT EXISTS idx_enrollments_student ON enrollments(student_id);
         """)
         # Lightweight migrations keep a database created by the first slice usable.
         task_columns = {row["name"] for row in c.execute("PRAGMA table_info(tasks)")}
