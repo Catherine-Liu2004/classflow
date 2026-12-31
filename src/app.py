@@ -1,14 +1,16 @@
 """AI-assisted demonstration slice. Synthetic data only; no production authentication."""
-import os, sqlite3, secrets, hashlib, hmac, json
+import os, sqlite3, secrets, hashlib, hmac, json, tempfile
 from contextlib import contextmanager, asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 from fastapi import FastAPI, HTTPException, Header, Depends
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, Response
 from pydantic import BaseModel, Field
 
 DB = os.environ.get("CLASSFLOW_DB", "classflow-demo.db")
+EXPORT_DIR = os.environ.get("CLASSFLOW_EXPORT_DIR", "classflow-exports")
+EXPORT_SCHEMA_VERSION = "1.0"
 
 @contextmanager
 def db():
@@ -69,6 +71,8 @@ def initialize():
         CREATE TABLE IF NOT EXISTS ai_configs(task_id INTEGER PRIMARY KEY REFERENCES tasks(id), enabled INTEGER NOT NULL DEFAULT 0, prompt TEXT NOT NULL DEFAULT '', scoring_rule TEXT NOT NULL DEFAULT '', version INTEGER NOT NULL DEFAULT 1, updated_by INTEGER REFERENCES users(id), updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
         CREATE TABLE IF NOT EXISTS ai_config_versions(id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id), version INTEGER NOT NULL, enabled INTEGER NOT NULL, prompt TEXT NOT NULL DEFAULT '', scoring_rule TEXT NOT NULL DEFAULT '', updated_by INTEGER REFERENCES users(id), updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(task_id, version));
         CREATE TABLE IF NOT EXISTS ai_interactions(id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id), student_id INTEGER NOT NULL REFERENCES users(id), prompt TEXT NOT NULL, response TEXT, status TEXT NOT NULL, source_type TEXT NOT NULL DEFAULT 'mock', ai_config_version INTEGER, asked_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, replied_at TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+        CREATE TABLE IF NOT EXISTS export_jobs(id INTEGER PRIMARY KEY, lesson_id INTEGER NOT NULL REFERENCES lessons(id), teacher_id INTEGER NOT NULL REFERENCES users(id), status TEXT NOT NULL DEFAULT 'Pending', schema_version TEXT NOT NULL, filename TEXT, error_message TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, completed_at TEXT);
+        CREATE INDEX IF NOT EXISTS idx_export_jobs_lesson ON export_jobs(lesson_id);
         CREATE TABLE IF NOT EXISTS questions(id INTEGER PRIMARY KEY, course_id INTEGER NOT NULL REFERENCES courses(id), created_by INTEGER NOT NULL REFERENCES users(id), created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
         CREATE TABLE IF NOT EXISTS ai_generation_batches(id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id), course_id INTEGER NOT NULL REFERENCES courses(id), teacher_id INTEGER NOT NULL REFERENCES users(id), knowledge_point TEXT NOT NULL, level TEXT NOT NULL, count INTEGER NOT NULL, question_type TEXT NOT NULL, source_question_id INTEGER REFERENCES questions(id), request_id TEXT, status TEXT NOT NULL, error_message TEXT, source_type TEXT NOT NULL DEFAULT 'mock', source_label TEXT NOT NULL DEFAULT 'Mock AI（模拟）', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, completed_at TEXT, UNIQUE(task_id, teacher_id, request_id));
         CREATE TABLE IF NOT EXISTS question_versions(id INTEGER PRIMARY KEY, question_id INTEGER NOT NULL REFERENCES questions(id), version INTEGER NOT NULL, content_json TEXT NOT NULL, knowledge_point TEXT NOT NULL, level TEXT NOT NULL, question_type TEXT NOT NULL, review_status TEXT NOT NULL DEFAULT 'Draft', publishable INTEGER NOT NULL DEFAULT 0, source_type TEXT NOT NULL DEFAULT 'mock', source_label TEXT NOT NULL DEFAULT 'Mock AI（模拟）', generation_batch_id INTEGER REFERENCES ai_generation_batches(id), source_question_id INTEGER REFERENCES questions(id), created_by INTEGER NOT NULL REFERENCES users(id), created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, reviewed_by INTEGER REFERENCES users(id), reviewed_at TEXT, review_comment TEXT, UNIQUE(question_id, version));
@@ -295,6 +299,160 @@ def build_lesson_process(c, lesson) -> dict:
             "ai_interaction_count": interaction_count,
         },
     }
+
+def build_export_document(c, lesson, job_id: int) -> dict:
+    base = build_lesson_process(c, lesson)
+    config_count = 0
+    for task in base["tasks"]:
+        versions = []
+        for row in c.execute(
+            "SELECT * FROM ai_config_versions WHERE task_id=? ORDER BY version",
+            (task["id"],),
+        ):
+            versions.append(
+                {
+                    "version": row["version"],
+                    "enabled": bool(row["enabled"]),
+                    "prompt": row["prompt"],
+                    "scoring_rule": row["scoring_rule"],
+                    "updated_by": row["updated_by"],
+                    "updated_at": iso_timestamp(row["updated_at"]),
+                    "source_type": "teacher",
+                    "source_label": "教师配置",
+                }
+            )
+        task["ai_config_versions"] = versions
+        config_count += len(versions)
+    base["lesson"].update({"source_type": "teacher", "source_label": "教师创建课时"})
+    base["course"].update({"source_type": "teacher", "source_label": "教师创建课程"})
+    base["summary"]["ai_config_version_count"] = config_count
+    return {
+        "schema_version": EXPORT_SCHEMA_VERSION,
+        "job_id": job_id,
+        "generated_at": base["generated_at"],
+        "source_type": "classflow_persisted",
+        "source_label": "ClassFlow 已持久化学习数据",
+        "lesson": base["lesson"],
+        "course": base["course"],
+        "members": base["members"],
+        "tasks": base["tasks"],
+        "summary": base["summary"],
+    }
+
+def export_filename(lesson_id: int, job_id: int) -> str:
+    return f"lesson-{lesson_id}-export-{job_id}-v{EXPORT_SCHEMA_VERSION}.json"
+
+def export_job_payload(row) -> dict:
+    completed = row["status"] == "Completed"
+    return {
+        "job_id": row["id"],
+        "id": row["id"],
+        "lesson_id": row["lesson_id"],
+        "status": row["status"],
+        "schema_version": row["schema_version"],
+        "filename": row["filename"],
+        "error_message": row["error_message"],
+        "created_at": iso_timestamp(row["created_at"]),
+        "completed_at": iso_timestamp(row["completed_at"]),
+        "download_url": f"/api/v1/exports/{row['id']}/download" if completed else None,
+    }
+
+def write_export_file(filename: str, document: dict) -> Path:
+    export_dir = Path(EXPORT_DIR)
+    export_dir.mkdir(parents=True, exist_ok=True)
+    target = export_dir / Path(filename).name
+    payload = json.dumps(document, ensure_ascii=False, indent=2)
+    fd, temp_name = tempfile.mkstemp(
+        dir=str(export_dir), prefix=target.name + ".", suffix=".tmp"
+    )
+    temp_path = Path(temp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
+            stream.write(payload)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        with temp_path.open("r", encoding="utf-8") as stream:
+            reparsed = json.load(stream)
+        if not isinstance(reparsed, dict) or reparsed.get("schema_version") != document.get("schema_version"):
+            raise ValueError("Exported JSON failed validation")
+        if reparsed.get("job_id") != document.get("job_id"):
+            raise ValueError("Exported JSON job mismatch")
+        os.replace(temp_path, target)
+        return target
+    except Exception:
+        try:
+            temp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+def remove_export_artifact(path) -> None:
+    try:
+        Path(path).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+def fail_export_job(job_id: int, message: str) -> None:
+    try:
+        with db() as c:
+            c.execute(
+                """
+                UPDATE export_jobs
+                SET status='Failed', filename=NULL, error_message=?, completed_at=CURRENT_TIMESTAMP
+                WHERE id=? AND status IN ('Pending','Running')
+                """,
+                (str(message)[:500], job_id),
+            )
+    except Exception:
+        pass
+
+def run_export_job(job_id: int, lesson_id: int, user):
+    filename = export_filename(lesson_id, job_id)
+    written_path = None
+    try:
+        with db() as c:
+            c.execute(
+                "UPDATE export_jobs SET status='Running' WHERE id=? AND status='Pending'",
+                (job_id,),
+            )
+        with db() as c:
+            c.execute("BEGIN")
+            lesson = lesson_access(c, lesson_id, user)
+            document = build_export_document(c, lesson, job_id)
+            written_path = write_export_file(filename, document)
+        with db() as c:
+            c.execute(
+                """
+                UPDATE export_jobs
+                SET status='Completed', filename=?, error_message=NULL, completed_at=CURRENT_TIMESTAMP
+                WHERE id=? AND status='Running'
+                """,
+                (filename, job_id),
+            )
+            row = c.execute("SELECT * FROM export_jobs WHERE id=?", (job_id,)).fetchone()
+            if not row or row["status"] != "Completed":
+                raise RuntimeError("Export job could not be completed")
+            return export_job_payload(row)
+    except HTTPException as exc:
+        if written_path is not None:
+            remove_export_artifact(written_path)
+        fail_export_job(job_id, f"HTTP {exc.status_code}: {exc.detail}")
+        raise
+    except Exception as exc:
+        if written_path is not None:
+            remove_export_artifact(written_path)
+        fail_export_job(job_id, f"{type(exc).__name__}: {exc}")
+        raise HTTPException(503, "Export failed")
+
+def authorized_export_job(c, job_id: int, user):
+    job = c.execute("SELECT * FROM export_jobs WHERE id=?", (job_id,)).fetchone()
+    if not job:
+        raise HTTPException(404, "Export job not found")
+    if user["role"] != "teacher" or job["teacher_id"] != user["id"]:
+        raise HTTPException(403, "Export job forbidden")
+    lesson_access(c, job["lesson_id"], user)
+    return job
 
 def mock_ai_hint(prompt: str, teacher_prompt: str = "") -> str:
     """Mock AI adapter. Clearly marked as simulated; not a real model call."""
@@ -638,6 +796,50 @@ def lesson_process(lesson_id:int, user=Depends(auth)):
         c.execute("BEGIN")
         lesson = lesson_access(c, lesson_id, user)
         return build_lesson_process(c, lesson)
+
+@app.post("/api/v1/lessons/{lesson_id}/exports", status_code=202)
+def create_lesson_export(lesson_id:int, user=Depends(auth)):
+    role(user,"teacher")
+    with db() as c:
+        lesson_access(c, lesson_id, user)
+        job_id = c.execute(
+            "INSERT INTO export_jobs(lesson_id,teacher_id,status,schema_version) VALUES (?,?,?,?)",
+            (lesson_id, user["id"], "Pending", EXPORT_SCHEMA_VERSION),
+        ).lastrowid
+    return run_export_job(job_id, lesson_id, user)
+
+@app.get("/api/v1/exports/{job_id}")
+def get_export_job(job_id:int, user=Depends(auth)):
+    role(user,"teacher")
+    with db() as c:
+        job = authorized_export_job(c, job_id, user)
+        return export_job_payload(job)
+
+@app.get("/api/v1/exports/{job_id}/download")
+def download_export(job_id:int, user=Depends(auth)):
+    role(user,"teacher")
+    with db() as c:
+        job = authorized_export_job(c, job_id, user)
+        if job["status"] != "Completed" or not job["filename"]:
+            raise HTTPException(409, "Export is not completed")
+        filename = Path(job["filename"]).name
+        artifact = Path(EXPORT_DIR) / filename
+        if not artifact.is_file():
+            raise HTTPException(409, "Export artifact unavailable")
+        try:
+            content = artifact.read_text(encoding="utf-8")
+            document = json.loads(content)
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            raise HTTPException(409, "Export artifact invalid")
+        if not isinstance(document, dict) or document.get("job_id") != job["id"]:
+            raise HTTPException(409, "Export artifact invalid")
+        if document.get("schema_version") != job["schema_version"]:
+            raise HTTPException(409, "Export artifact version mismatch")
+        return Response(
+            content=content,
+            media_type="application/json",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
 
 @app.post("/api/v1/tasks/{task_id}/submissions")
 def submit(task_id:int,x:SubmissionInput,user=Depends(auth)):
