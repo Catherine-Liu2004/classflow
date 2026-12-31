@@ -197,13 +197,15 @@ class LearningExportTests(unittest.TestCase):
         self.assertEqual(self.get(f"/exports/{retry.json()['job_id']}/download", self.teacher).status_code, 200)
 
     def test_atomic_replace_failure_removes_temporary_file(self):
-        document = {"schema_version": "1.0", "job_id": 999}
+        job = self.post(f"/lessons/{self.lesson['id']}/exports", {}, self.teacher).json()
+        export_dir = Path(m.EXPORT_DIR)
+        document = json.loads((export_dir / job["filename"]).read_text(encoding="utf-8"))
+        existing_files = {path.name for path in export_dir.iterdir()}
         with patch.object(m.os, "replace", side_effect=OSError("replace failed")):
             with self.assertRaises(OSError):
                 m.write_export_file("atomic-test.json", document)
-        export_dir = Path(m.EXPORT_DIR)
-        self.assertTrue(export_dir.is_dir())
-        self.assertEqual(list(export_dir.iterdir()), [])
+        self.assertEqual({path.name for path in export_dir.iterdir()}, existing_files)
+        self.assertNotIn("atomic-test.json", existing_files)
 
     def test_export_permissions_and_missing_resources(self):
         other_teacher = self.make_other_teacher()

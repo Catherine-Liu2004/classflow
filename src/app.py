@@ -1,5 +1,5 @@
 """AI-assisted demonstration slice. Synthetic data only; no production authentication."""
-import os, sqlite3, secrets, hashlib, hmac, json, tempfile
+import os, re, sqlite3, secrets, hashlib, hmac, json, tempfile
 from contextlib import contextmanager, asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -11,6 +11,292 @@ from pydantic import BaseModel, Field
 DB = os.environ.get("CLASSFLOW_DB", "classflow-demo.db")
 EXPORT_DIR = os.environ.get("CLASSFLOW_EXPORT_DIR", "classflow-exports")
 EXPORT_SCHEMA_VERSION = "1.0"
+
+_TIMESTAMP_PATTERN = r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$"
+_SOURCE_REQUIRED = ["source_type", "source_label"]
+_SOURCE_PROPERTIES = {
+    "source_type": {"type": "string", "minLength": 1},
+    "source_label": {"type": "string", "minLength": 1},
+}
+_NULLABLE_INTEGER = {"type": ["integer", "null"], "minimum": 1}
+_TIMESTAMP = {"type": "string", "format": "date-time", "pattern": _TIMESTAMP_PATTERN}
+_NULLABLE_TIMESTAMP = {
+    "type": ["string", "null"],
+    "format": "date-time",
+    "pattern": _TIMESTAMP_PATTERN,
+}
+
+EXPORT_DOCUMENT_SCHEMA = {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "$id": f"https://classflow.local/schemas/export-{EXPORT_SCHEMA_VERSION}.json",
+    "title": "ClassFlow lesson learning-process export",
+    "description": "Versioned lesson snapshot with task attempts, AI interactions and source labels.",
+    "schema_version": EXPORT_SCHEMA_VERSION,
+    "type": "object",
+    "additionalProperties": False,
+    "required": [
+        "schema_version",
+        "job_id",
+        "generated_at",
+        "source_type",
+        "source_label",
+        "lesson",
+        "course",
+        "members",
+        "tasks",
+        "summary",
+    ],
+    "properties": {
+        "schema_version": {"type": "string", "enum": [EXPORT_SCHEMA_VERSION]},
+        "job_id": {"type": "integer", "minimum": 1},
+        "generated_at": _TIMESTAMP,
+        "source_type": {"type": "string", "enum": ["classflow_persisted"]},
+        "source_label": {"type": "string", "minLength": 1},
+        "lesson": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": [
+                "id",
+                "course_id",
+                "title",
+                "created_by",
+                "created_at",
+                *_SOURCE_REQUIRED,
+            ],
+            "properties": {
+                "id": {"type": "integer", "minimum": 1},
+                "course_id": {"type": "integer", "minimum": 1},
+                "title": {"type": "string", "minLength": 1},
+                "created_by": _NULLABLE_INTEGER,
+                "created_at": _TIMESTAMP,
+                **_SOURCE_PROPERTIES,
+            },
+        },
+        "course": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["id", "name", *_SOURCE_REQUIRED],
+            "properties": {
+                "id": {"type": "integer", "minimum": 1},
+                "name": {"type": "string", "minLength": 1},
+                **_SOURCE_PROPERTIES,
+            },
+        },
+        "members": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["student_ref", "enrolled"],
+                "properties": {
+                    "student_ref": {"type": "string", "minLength": 1},
+                    "enrolled": {"type": "boolean"},
+                },
+            },
+        },
+        "tasks": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": [
+                    "id",
+                    "title",
+                    "status",
+                    "submissions",
+                    "ai_interactions",
+                    "ai_config_versions",
+                    *_SOURCE_REQUIRED,
+                ],
+                "properties": {
+                    "id": {"type": "integer", "minimum": 1},
+                    "title": {"type": "string", "minLength": 1},
+                    "status": {"type": "string", "minLength": 1},
+                    **_SOURCE_PROPERTIES,
+                    "submissions": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": [
+                                "id",
+                                "student_ref",
+                                "answer",
+                                "attempt",
+                                "submitted_at",
+                                *_SOURCE_REQUIRED,
+                            ],
+                            "properties": {
+                                "id": {"type": "integer", "minimum": 1},
+                                "student_ref": {"type": "string", "minLength": 1},
+                                "answer": {"type": "string", "minLength": 1},
+                                "attempt": {"type": "integer", "minimum": 1},
+                                "submitted_at": _TIMESTAMP,
+                                **_SOURCE_PROPERTIES,
+                            },
+                        },
+                    },
+                    "ai_interactions": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": [
+                                "id",
+                                "task_id",
+                                "student_ref",
+                                "prompt",
+                                "response",
+                                "status",
+                                "source_type",
+                                "ai_config_version",
+                                "asked_at",
+                                "replied_at",
+                                "created_at",
+                                "source_label",
+                            ],
+                            "properties": {
+                                "id": {"type": "integer", "minimum": 1},
+                                "task_id": {"type": "integer", "minimum": 1},
+                                "student_ref": {"type": "string", "minLength": 1},
+                                "prompt": {"type": "string", "minLength": 1},
+                                "response": {"type": ["string", "null"]},
+                                "status": {"type": "string", "minLength": 1},
+                                **_SOURCE_PROPERTIES,
+                                "ai_config_version": _NULLABLE_INTEGER,
+                                "asked_at": _TIMESTAMP,
+                                "replied_at": _NULLABLE_TIMESTAMP,
+                                "created_at": _TIMESTAMP,
+                            },
+                        },
+                    },
+                    "ai_config_versions": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": [
+                                "version",
+                                "enabled",
+                                "prompt",
+                                "scoring_rule",
+                                "updated_by",
+                                "updated_at",
+                                *_SOURCE_REQUIRED,
+                            ],
+                            "properties": {
+                                "version": {"type": "integer", "minimum": 1},
+                                "enabled": {"type": "boolean"},
+                                "prompt": {"type": "string"},
+                                "scoring_rule": {"type": "string"},
+                                "updated_by": _NULLABLE_INTEGER,
+                                "updated_at": _TIMESTAMP,
+                                **_SOURCE_PROPERTIES,
+                            },
+                        },
+                    },
+                },
+            },
+        },
+        "summary": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": [
+                "member_count",
+                "task_count",
+                "submission_count",
+                "ai_interaction_count",
+                "ai_config_version_count",
+            ],
+            "properties": {
+                "member_count": {"type": "integer", "minimum": 0},
+                "task_count": {"type": "integer", "minimum": 0},
+                "submission_count": {"type": "integer", "minimum": 0},
+                "ai_interaction_count": {"type": "integer", "minimum": 0},
+                "ai_config_version_count": {"type": "integer", "minimum": 0},
+            },
+        },
+    },
+}
+
+def _json_type_matches(value, expected: str) -> bool:
+    if expected == "object":
+        return isinstance(value, dict)
+    if expected == "array":
+        return isinstance(value, list)
+    if expected == "string":
+        return isinstance(value, str)
+    if expected == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if expected == "number":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if expected == "boolean":
+        return isinstance(value, bool)
+    if expected == "null":
+        return value is None
+    return False
+
+def _schema_errors(value, schema: dict, path: str = "$") -> list[str]:
+    """Validate the JSON-Schema subset used by EXPORT_DOCUMENT_SCHEMA."""
+    errors = []
+    expected = schema.get("type")
+    if expected is not None:
+        names = expected if isinstance(expected, list) else [expected]
+        if not any(_json_type_matches(value, name) for name in names):
+            return [f"{path}: expected {'/'.join(names)}"]
+    if "enum" in schema and value not in schema["enum"]:
+        errors.append(f"{path}: must be one of {schema['enum']}")
+    if isinstance(value, str):
+        if len(value) < schema.get("minLength", 0):
+            errors.append(f"{path}: shorter than {schema['minLength']}")
+        if "maxLength" in schema and len(value) > schema["maxLength"]:
+            errors.append(f"{path}: longer than {schema['maxLength']}")
+        if "pattern" in schema and re.fullmatch(schema["pattern"], value) is None:
+            errors.append(f"{path}: does not match required format")
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if "minimum" in schema and value < schema["minimum"]:
+            errors.append(f"{path}: below minimum {schema['minimum']}")
+    if isinstance(value, dict):
+        for key in schema.get("required", []):
+            if key not in value:
+                errors.append(f"{path}.{key}: is required")
+        properties = schema.get("properties", {})
+        for key, item in value.items():
+            if key in properties:
+                errors.extend(_schema_errors(item, properties[key], f"{path}.{key}"))
+            elif schema.get("additionalProperties") is False:
+                errors.append(f"{path}.{key}: is not allowed")
+    if isinstance(value, list) and "items" in schema:
+        for index, item in enumerate(value):
+            errors.extend(_schema_errors(item, schema["items"], f"{path}[{index}]"))
+    return errors
+
+def export_document_errors(
+    document: Any,
+    *,
+    expected_job_id: int | None = None,
+    expected_lesson_id: int | None = None,
+    expected_schema_version: str | None = None,
+) -> list[str]:
+    errors = _schema_errors(document, EXPORT_DOCUMENT_SCHEMA)
+    if not isinstance(document, dict):
+        return errors
+    if expected_job_id is not None and document.get("job_id") != expected_job_id:
+        errors.append("$.job_id: does not match export job")
+    if expected_lesson_id is not None and not (
+        isinstance(document.get("lesson"), dict)
+        and document["lesson"].get("id") == expected_lesson_id
+    ):
+        errors.append("$.lesson.id: does not match export lesson")
+    if expected_schema_version is not None and document.get("schema_version") != expected_schema_version:
+        errors.append("$.schema_version: does not match export job")
+    return errors
+
+def validate_export_document(document: Any, **expected) -> Any:
+    errors = export_document_errors(document, **expected)
+    if errors:
+        raise ValueError("Export schema validation failed: " + "; ".join(errors[:5]))
+    return document
 
 @contextmanager
 def db():
@@ -358,6 +644,7 @@ def export_job_payload(row) -> dict:
     }
 
 def write_export_file(filename: str, document: dict) -> Path:
+    validate_export_document(document)
     export_dir = Path(EXPORT_DIR)
     export_dir.mkdir(parents=True, exist_ok=True)
     target = export_dir / Path(filename).name
@@ -374,10 +661,12 @@ def write_export_file(filename: str, document: dict) -> Path:
             os.fsync(stream.fileno())
         with temp_path.open("r", encoding="utf-8") as stream:
             reparsed = json.load(stream)
-        if not isinstance(reparsed, dict) or reparsed.get("schema_version") != document.get("schema_version"):
-            raise ValueError("Exported JSON failed validation")
-        if reparsed.get("job_id") != document.get("job_id"):
-            raise ValueError("Exported JSON job mismatch")
+        validate_export_document(
+            reparsed,
+            expected_job_id=document["job_id"],
+            expected_lesson_id=document["lesson"]["id"],
+            expected_schema_version=document["schema_version"],
+        )
         os.replace(temp_path, target)
         return target
     except Exception:
@@ -808,6 +1097,10 @@ def create_lesson_export(lesson_id:int, user=Depends(auth)):
         ).lastrowid
     return run_export_job(job_id, lesson_id, user)
 
+@app.get("/api/v1/exports/schema")
+def get_export_schema(user=Depends(auth)):
+    return EXPORT_DOCUMENT_SCHEMA
+
 @app.get("/api/v1/exports/{job_id}")
 def get_export_job(job_id:int, user=Depends(auth)):
     role(user,"teacher")
@@ -835,6 +1128,15 @@ def download_export(job_id:int, user=Depends(auth)):
             raise HTTPException(409, "Export artifact invalid")
         if document.get("schema_version") != job["schema_version"]:
             raise HTTPException(409, "Export artifact version mismatch")
+        try:
+            validate_export_document(
+                document,
+                expected_job_id=job["id"],
+                expected_lesson_id=job["lesson_id"],
+                expected_schema_version=job["schema_version"],
+            )
+        except ValueError:
+            raise HTTPException(409, "Export artifact failed schema validation")
         return Response(
             content=content,
             media_type="application/json",
