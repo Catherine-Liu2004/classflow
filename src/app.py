@@ -35,15 +35,37 @@ def initialize():
         CREATE TABLE IF NOT EXISTS enrollments(course_id INTEGER REFERENCES courses(id), student_id INTEGER REFERENCES users(id), PRIMARY KEY(course_id,student_id));
         CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY, course_id INTEGER NOT NULL REFERENCES courses(id), title TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'Published');
         CREATE TABLE IF NOT EXISTS submissions(id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id), student_id INTEGER NOT NULL REFERENCES users(id), answer TEXT NOT NULL, idem TEXT NOT NULL, attempt INTEGER NOT NULL, submitted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(task_id,student_id,idem), UNIQUE(task_id,student_id,attempt));
-        CREATE TABLE IF NOT EXISTS ai_configs(task_id INTEGER PRIMARY KEY REFERENCES tasks(id), enabled INTEGER NOT NULL DEFAULT 0, prompt TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
-        CREATE TABLE IF NOT EXISTS ai_interactions(id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id), student_id INTEGER NOT NULL REFERENCES users(id), prompt TEXT NOT NULL, response TEXT, status TEXT NOT NULL, source_type TEXT NOT NULL DEFAULT 'mock', asked_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, replied_at TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+        CREATE TABLE IF NOT EXISTS ai_configs(task_id INTEGER PRIMARY KEY REFERENCES tasks(id), enabled INTEGER NOT NULL DEFAULT 0, prompt TEXT NOT NULL DEFAULT '', scoring_rule TEXT NOT NULL DEFAULT '', version INTEGER NOT NULL DEFAULT 1, updated_by INTEGER REFERENCES users(id), updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+        CREATE TABLE IF NOT EXISTS ai_config_versions(id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id), version INTEGER NOT NULL, enabled INTEGER NOT NULL, prompt TEXT NOT NULL DEFAULT '', scoring_rule TEXT NOT NULL DEFAULT '', updated_by INTEGER REFERENCES users(id), updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(task_id, version));
+        CREATE TABLE IF NOT EXISTS ai_interactions(id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id), student_id INTEGER NOT NULL REFERENCES users(id), prompt TEXT NOT NULL, response TEXT, status TEXT NOT NULL, source_type TEXT NOT NULL DEFAULT 'mock', ai_config_version INTEGER, asked_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, replied_at TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
         """)
+        # Lightweight migration for databases created before US-088 added versioned AI rules.
+        config_columns = {row["name"] for row in c.execute("PRAGMA table_info(ai_configs)")}
+        if "scoring_rule" not in config_columns:
+            c.execute("ALTER TABLE ai_configs ADD COLUMN scoring_rule TEXT NOT NULL DEFAULT ''")
+        if "version" not in config_columns:
+            c.execute("ALTER TABLE ai_configs ADD COLUMN version INTEGER NOT NULL DEFAULT 1")
+        if "updated_by" not in config_columns:
+            c.execute("ALTER TABLE ai_configs ADD COLUMN updated_by INTEGER")
+        # Preserve legacy config rows as version 1 of their history.
+        c.execute(
+            """
+            INSERT INTO ai_config_versions(task_id, version, enabled, prompt, scoring_rule, updated_by, updated_at)
+            SELECT c.task_id, c.version, c.enabled, c.prompt, c.scoring_rule, c.updated_by, c.updated_at
+            FROM ai_configs c
+            WHERE NOT EXISTS (
+                SELECT 1 FROM ai_config_versions v WHERE v.task_id=c.task_id AND v.version=c.version
+            )
+            """
+        )
         # Lightweight migration for databases created before US-015 added timing columns.
         columns = {row["name"] for row in c.execute("PRAGMA table_info(ai_interactions)")}
         if "asked_at" not in columns:
             c.execute("ALTER TABLE ai_interactions ADD COLUMN asked_at TEXT")
         if "replied_at" not in columns:
             c.execute("ALTER TABLE ai_interactions ADD COLUMN replied_at TEXT")
+        if "ai_config_version" not in columns:
+            c.execute("ALTER TABLE ai_interactions ADD COLUMN ai_config_version INTEGER")
         c.execute("UPDATE ai_interactions SET asked_at=created_at WHERE asked_at IS NULL")
         c.execute("UPDATE ai_interactions SET replied_at=created_at WHERE replied_at IS NULL AND status='Responded'")
         for name, pwd, role in [("teacher","teacher-demo","teacher"),("student","student-demo","student"),("student2","student2-demo","student")]:
@@ -70,6 +92,8 @@ class SubmissionInput(BaseModel):
 class AIConfigInput(BaseModel):
     enabled: bool
     prompt: str = Field(default="", max_length=2000)
+    scoring_rule: str = Field(default="", max_length=2000)
+    expected_version: int | None = Field(default=None, ge=0)
 class HintInput(BaseModel):
     prompt: str = Field(min_length=1, max_length=2000)
     request_id: str = Field(min_length=1, max_length=100)
@@ -97,8 +121,10 @@ def task_access(c, task_id, user):
     access(c,task["course_id"],user)
     return task
 
-def mock_ai_hint(prompt: str) -> str:
+def mock_ai_hint(prompt: str, teacher_prompt: str = "") -> str:
     """Mock AI adapter. Clearly marked as simulated; not a real model call."""
+    if teacher_prompt:
+        return f"[AI-MOCK] 提示（教师规则：{teacher_prompt}）：请先回顾任务要求，再分步检查你的思路。你的问题：{prompt}"
     return f"[AI-MOCK] 提示：请先回顾任务要求，再分步检查你的思路。你的问题：{prompt}"
 
 AI_SOURCE_LABELS = {"mock": "Mock AI（模拟）"}
@@ -107,10 +133,24 @@ def ai_source_label(source_type: str | None) -> str:
     """Return a display-safe source label without exposing raw provider details."""
     return AI_SOURCE_LABELS.get(source_type or "", source_type or "未知来源")
 
+def ai_config_payload(row) -> dict:
+    return {
+        "task_id": row["task_id"],
+        "activity_id": row["task_id"],
+        "enabled": bool(row["enabled"]),
+        "prompt": row["prompt"],
+        "scoring_rule": row["scoring_rule"],
+        "version": row["version"],
+        "updated_by": row["updated_by"],
+        "updated_at": row["updated_at"],
+        "source_type": "teacher",
+        "source_label": "教师配置",
+    }
+
 def ai_interaction_rows(c, activity_id: int, student_id: int | None = None):
     sql = """
         SELECT id, task_id, student_id, prompt, response, status, source_type,
-               COALESCE(asked_at, created_at) AS asked_at, replied_at, created_at
+               ai_config_version, COALESCE(asked_at, created_at) AS asked_at, replied_at, created_at
         FROM ai_interactions WHERE task_id=?
     """
     params = [activity_id]
@@ -211,21 +251,76 @@ def progress(task_id:int,user=Depends(auth)):
 @app.put("/api/v1/activities/{activity_id}/ai-config")
 def configure_ai(activity_id:int, x:AIConfigInput, user=Depends(auth)):
     role(user,"teacher")
+    prompt = x.prompt.strip()
+    scoring_rule = x.scoring_rule.strip()
+    if x.enabled and not (prompt or scoring_rule):
+        raise HTTPException(422, "AI rules are required when AI is enabled")
     with db() as c:
         task_access(c, activity_id, user)
+        c.execute("BEGIN IMMEDIATE")
+        current = c.execute("SELECT * FROM ai_configs WHERE task_id=?", (activity_id,)).fetchone()
+        current_version = current["version"] if current else 0
+        if x.expected_version is not None and x.expected_version != current_version:
+            raise HTTPException(409, f"AI config version conflict: current version is {current_version}")
+        new_version = current_version + 1
+        if current:
+            c.execute(
+                """
+                UPDATE ai_configs
+                SET enabled=?, prompt=?, scoring_rule=?, version=?, updated_by=?, updated_at=CURRENT_TIMESTAMP
+                WHERE task_id=?
+                """,
+                (1 if x.enabled else 0, prompt, scoring_rule, new_version, user["id"], activity_id),
+            )
+        else:
+            c.execute(
+                """
+                INSERT INTO ai_configs(task_id, enabled, prompt, scoring_rule, version, updated_by, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                """,
+                (activity_id, 1 if x.enabled else 0, prompt, scoring_rule, new_version, user["id"]),
+            )
         c.execute(
             """
-            INSERT INTO ai_configs(task_id, enabled, prompt, updated_at)
-            VALUES (?, ?, ?, CURRENT_TIMESTAMP)
-            ON CONFLICT(task_id) DO UPDATE SET
-                enabled=excluded.enabled,
-                prompt=excluded.prompt,
-                updated_at=CURRENT_TIMESTAMP
+            INSERT INTO ai_config_versions(task_id, version, enabled, prompt, scoring_rule, updated_by, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
             """,
-            (activity_id, 1 if x.enabled else 0, x.prompt),
+            (activity_id, new_version, 1 if x.enabled else 0, prompt, scoring_rule, user["id"]),
         )
         row = c.execute("SELECT * FROM ai_configs WHERE task_id=?", (activity_id,)).fetchone()
-        return {"task_id": row["task_id"], "enabled": bool(row["enabled"]), "prompt": row["prompt"]}
+        return ai_config_payload(row)
+
+@app.get("/api/v1/activities/{activity_id}/ai-config")
+def get_ai_config(activity_id:int, user=Depends(auth)):
+    role(user,"teacher")
+    with db() as c:
+        task_access(c, activity_id, user)
+        row = c.execute("SELECT * FROM ai_configs WHERE task_id=?", (activity_id,)).fetchone()
+        if row:
+            return ai_config_payload(row)
+        return {
+            "task_id": activity_id,
+            "activity_id": activity_id,
+            "enabled": False,
+            "prompt": "",
+            "scoring_rule": "",
+            "version": 0,
+            "updated_by": None,
+            "updated_at": None,
+            "source_type": "default",
+            "source_label": "默认禁用（未配置）",
+        }
+
+@app.get("/api/v1/activities/{activity_id}/ai-config/versions")
+def list_ai_config_versions(activity_id:int, user=Depends(auth)):
+    role(user,"teacher")
+    with db() as c:
+        task_access(c, activity_id, user)
+        rows = c.execute(
+            "SELECT * FROM ai_config_versions WHERE task_id=? ORDER BY version DESC",
+            (activity_id,),
+        )
+        return [ai_config_payload(row) for row in rows]
 
 @app.post("/api/v1/activities/{activity_id}/hints")
 def request_hint(activity_id:int, x:HintInput, user=Depends(auth)):
@@ -233,23 +328,24 @@ def request_hint(activity_id:int, x:HintInput, user=Depends(auth)):
     with db() as c:
         task_access(c, activity_id, user)
         cfg = c.execute("SELECT * FROM ai_configs WHERE task_id=?", (activity_id,)).fetchone()
+        cfg_version = cfg["version"] if cfg else None
         if not cfg or not cfg["enabled"]:
             # 记录被拒绝的交互，但不调用外部 AI
             c.execute(
-                "INSERT INTO ai_interactions(task_id, student_id, prompt, response, status, source_type, asked_at) VALUES (?,?,?,?,?,?,CURRENT_TIMESTAMP)",
-                (activity_id, user["id"], x.prompt, None, "Rejected", "mock"),
+                "INSERT INTO ai_interactions(task_id, student_id, prompt, response, status, source_type, ai_config_version, asked_at) VALUES (?,?,?,?,?,?,?,CURRENT_TIMESTAMP)",
+                (activity_id, user["id"], x.prompt, None, "Rejected", "mock", cfg_version),
             )
             c.commit()  # Persist the audit row even though the request returns 403.
             raise HTTPException(403, "AI is disabled for this activity")
         # Pending
         cur = c.execute(
-            "INSERT INTO ai_interactions(task_id, student_id, prompt, response, status, source_type, asked_at) VALUES (?,?,?,?,?,?,CURRENT_TIMESTAMP)",
-            (activity_id, user["id"], x.prompt, None, "Pending", "mock"),
+            "INSERT INTO ai_interactions(task_id, student_id, prompt, response, status, source_type, ai_config_version, asked_at) VALUES (?,?,?,?,?,?,?,CURRENT_TIMESTAMP)",
+            (activity_id, user["id"], x.prompt, None, "Pending", "mock", cfg_version),
         )
         interaction_id = cur.lastrowid
         c.commit()
         try:
-            response = mock_ai_hint(x.prompt)
+            response = mock_ai_hint(x.prompt, cfg["prompt"])
             c.execute(
                 "UPDATE ai_interactions SET response=?, status=?, source_type=?, replied_at=CURRENT_TIMESTAMP WHERE id=?",
                 (response, "Responded", "mock", interaction_id),
@@ -261,6 +357,7 @@ def request_hint(activity_id:int, x:HintInput, user=Depends(auth)):
                 "source_type": "mock",
                 "ai_generated": True,
                 "response": response,
+                "ai_config_version": cfg_version,
             }
         except Exception:
             c.execute("UPDATE ai_interactions SET status=? WHERE id=?", ("Failed", interaction_id))
