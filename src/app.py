@@ -526,6 +526,88 @@ def student_feedback(task_id:int|None=None, course_id:int|None=None, user=Depend
         ).fetchall()
         return [feedback_payload(row) for row in rows]
 
+@app.get("/api/v1/courses/{course_id}/statistics")
+@app.get("/api/v1/courses/{course_id}/stats")
+def course_statistics(course_id:int, user=Depends(auth)):
+    """Class completion statistics with each (student, task) pair counted once."""
+    role(user, "teacher")
+    with db() as c:
+        course = access(c, course_id, user)
+        total = c.execute(
+            "SELECT COUNT(*) FROM enrollments WHERE course_id=?", (course_id,)
+        ).fetchone()[0]
+        tasks = c.execute(
+            """
+            SELECT id,title,deadline FROM tasks
+            WHERE course_id=? AND status='Published' ORDER BY id
+            """,
+            (course_id,),
+        ).fetchall()
+        submitted_students = set()
+        task_items = []
+        completed_pairs = 0
+        feedback_count = 0
+        for task in tasks:
+            submitted_ids = {
+                row["student_id"]
+                for row in c.execute(
+                    """
+                    SELECT DISTINCT s.student_id FROM submissions s
+                    JOIN enrollments e ON e.course_id=? AND e.student_id=s.student_id
+                    WHERE s.task_id=?
+                    """,
+                    (course_id, task["id"]),
+                )
+            }
+            submitted = len(submitted_ids)
+            completed_pairs += submitted
+            submitted_students |= submitted_ids
+            last = c.execute(
+                "SELECT MAX(submitted_at) FROM submissions WHERE task_id=?", (task["id"],)
+            ).fetchone()[0]
+            task_feedback = c.execute(
+                """
+                SELECT COUNT(*) FROM grading_records gr
+                JOIN submissions s ON s.id=gr.submission_id
+                WHERE s.task_id=?
+                """,
+                (task["id"],),
+            ).fetchone()[0]
+            feedback_count += task_feedback
+            task_items.append(
+                {
+                    "task_id": task["id"],
+                    "title": task["title"],
+                    "deadline": task["deadline"],
+                    "total": total,
+                    "submitted": submitted,
+                    "pending": total - submitted,
+                    "completion_rate": submitted / total if total else 0,
+                    "last_submitted_at": last,
+                    "feedback_count": task_feedback,
+                }
+            )
+        expected_pairs = total * len(tasks)
+        submitted_total = len(submitted_students)
+        return {
+            "course_id": course["id"],
+            "course_name": course["name"],
+            "total_students": total,
+            "total": total,
+            "submitted_students": submitted_total,
+            "submitted": submitted_total,
+            "pending_students": total - submitted_total,
+            "pending": total - submitted_total,
+            "task_count": len(tasks),
+            "completed_submissions": completed_pairs,
+            "expected_submissions": expected_pairs,
+            "completion_rate": completed_pairs / expected_pairs if expected_pairs else 0,
+            "student_completion_rate": submitted_total / total if total else 0,
+            "feedback_count": feedback_count,
+            "tasks": task_items,
+            "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+
 @app.get("/api/v1/tasks/{task_id}/progress")
 def progress(task_id:int,user=Depends(auth)):
     return progress_snapshot(task_id, user)
