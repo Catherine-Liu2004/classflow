@@ -1,5 +1,5 @@
 """AI-assisted demonstration slice. Synthetic data only; no production authentication."""
-import os, re, sqlite3, secrets, hashlib, hmac, json, tempfile
+import os, re, sqlite3, secrets, hashlib, hmac, json, tempfile, time
 from contextlib import contextmanager, asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1601,6 +1601,326 @@ def list_ai_interactions(activity_id:int, student_id:int|None=None, user=Depends
                 raise HTTPException(403, "Student forbidden")
             return ai_interaction_rows(c, activity_id, student_id)
         return ai_interaction_rows(c, activity_id)
+
+DEMO_TIME_LIMIT_SECONDS = 15 * 60
+DEMO_SOURCE_TYPE = "synthetic_demo"
+DEMO_SOURCE_LABEL = "独立初始化演示（Mock 模拟数据）"
+DEMO_EVIDENCE_NOTICE = "本演示仅使用合成账号与 Mock AI，用于独立验收，不作为真实教学效果证据。"
+_DEMO_BUSINESS_TABLES = (
+    "courses",
+    "lessons",
+    "enrollments",
+    "tasks",
+    "submissions",
+    "ai_configs",
+    "ai_config_versions",
+    "ai_interactions",
+    "export_jobs",
+    "questions",
+    "ai_generation_batches",
+    "question_versions",
+)
+
+def _occupied_demo_tables() -> list[str]:
+    with db() as c:
+        return [
+            table
+            for table in _DEMO_BUSINESS_TABLES
+            if c.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone()
+        ]
+
+def _cleanup_demo_run(course_id: int) -> None:
+    """Remove only the business rows and artifacts created by one failed demo run."""
+    artifact_names = []
+    with db() as c:
+        artifact_names = [
+            row["filename"]
+            for row in c.execute(
+                """
+                SELECT filename FROM export_jobs
+                WHERE lesson_id IN (SELECT id FROM lessons WHERE course_id=?)
+                  AND filename IS NOT NULL
+                """,
+                (course_id,),
+            )
+        ]
+        c.execute(
+            """
+            DELETE FROM question_versions
+            WHERE question_id IN (SELECT id FROM questions WHERE course_id=?)
+               OR generation_batch_id IN (
+                   SELECT id FROM ai_generation_batches WHERE course_id=?
+               )
+            """,
+            (course_id, course_id),
+        )
+        c.execute("DELETE FROM ai_generation_batches WHERE course_id=?", (course_id,))
+        c.execute("DELETE FROM questions WHERE course_id=?", (course_id,))
+        for table in ("ai_interactions", "ai_config_versions", "ai_configs", "submissions"):
+            c.execute(
+                f"DELETE FROM {table} WHERE task_id IN "
+                "(SELECT id FROM tasks WHERE course_id=?)",
+                (course_id,),
+            )
+        c.execute("DELETE FROM tasks WHERE course_id=?", (course_id,))
+        c.execute(
+            "DELETE FROM export_jobs WHERE lesson_id IN "
+            "(SELECT id FROM lessons WHERE course_id=?)",
+            (course_id,),
+        )
+        c.execute("DELETE FROM lessons WHERE course_id=?", (course_id,))
+        c.execute("DELETE FROM enrollments WHERE course_id=?", (course_id,))
+        c.execute("DELETE FROM courses WHERE id=?", (course_id,))
+    for filename in artifact_names:
+        remove_export_artifact(Path(EXPORT_DIR) / Path(filename).name)
+
+def run_independent_demo(user):
+    """Run the full teacher/student/AI/export loop on an empty database using Mock AI only."""
+    started = time.monotonic()
+    occupied = _occupied_demo_tables()
+    if occupied:
+        raise HTTPException(
+            409,
+            "Demo initialization requires an empty test database; existing data found in: "
+            + ", ".join(occupied),
+        )
+    with db() as c:
+        rows = c.execute(
+            "SELECT id,name FROM users WHERE role='student' AND name IN ('student','student2') ORDER BY id"
+        ).fetchall()
+    if len(rows) != 2:
+        raise HTTPException(
+            503,
+            "Demo initialization failed: seeded synthetic student accounts are unavailable",
+        )
+    student1 = {"id": rows[0]["id"], "name": rows[0]["name"], "role": "student"}
+    student2 = {"id": rows[1]["id"], "name": rows[1]["name"], "role": "student"}
+    course_id = None
+    try:
+        course = create_course(CourseInput(name="[演示] 人机协同课堂闭环"), user=user)
+        course_id = course["id"]
+        for student in (student1, student2):
+            join(course_id, user=student)
+        lesson = create_lesson(
+            course_id, LessonInput(title="演示课时：从任务到学习记录"), user=user
+        )
+        activity = create_activity(
+            lesson["id"],
+            TaskInput(title="演示任务：说明核心概念并请求 AI 提示"),
+            user=user,
+        )
+        activity_id = activity["id"]
+        config = configure_ai(
+            activity_id,
+            AIConfigInput(
+                enabled=True,
+                prompt="先追问学生的思路，只给提示，不直接给出答案。",
+                scoring_rule="按步骤完整性评价，标注模拟反馈。",
+            ),
+            user=user,
+        )
+        hint = request_hint(
+            activity_id,
+            HintInput(
+                prompt="我应该如何开始分析这个问题？",
+                request_id="independent-demo-hint-1",
+            ),
+            user=student1,
+        )
+        submissions = [
+            submit(
+                activity_id,
+                SubmissionInput(
+                    answer="第一步先梳理题目条件，第二步分步推导并检查结果。",
+                    idempotency_key="independent-demo-submission-1",
+                ),
+                user=student1,
+            ),
+            submit(
+                activity_id,
+                SubmissionInput(
+                    answer="补充：还需要验证边界条件，并说明每一步依据。",
+                    idempotency_key="independent-demo-submission-2",
+                ),
+                user=student1,
+            ),
+            submit(
+                activity_id,
+                SubmissionInput(
+                    answer="先回顾任务要求，再按步骤检查自己的思路。",
+                    idempotency_key="independent-demo-submission-3",
+                ),
+                user=student2,
+            ),
+        ]
+        batch = generate_variants(
+            activity_id,
+            VariantInput(
+                knowledge_point="演示知识点：分步推理",
+                level="easy",
+                count=2,
+                question_type="single_choice",
+                request_id="independent-demo-variants-1",
+            ),
+            user=user,
+        )
+        drafts = batch.get("drafts", [])
+        if len(drafts) != 2:
+            raise RuntimeError("Mock AI did not create the expected draft variants")
+        bank_before = question_bank(course_id, user=user)
+        if bank_before:
+            raise RuntimeError("Mock AI drafts were auto-published before teacher review")
+        edited_content = dict(drafts[0]["content"])
+        edited_content["stem"] = str(edited_content.get("stem", "")) + "（教师已审核确认）"
+        edited = edit_question(
+            drafts[0]["question_id"],
+            QuestionEditInput(
+                base_version=drafts[0]["version"],
+                content=edited_content,
+            ),
+            user=user,
+        )
+        review = review_question(
+            drafts[0]["question_id"],
+            QuestionReviewInput(
+                version=edited["version"],
+                decision="approve",
+                comment="演示流程：教师编辑并确认后入库",
+            ),
+            user=user,
+        )
+        bank_after = question_bank(course_id, user=user)
+        if len(bank_after) != 1:
+            raise RuntimeError("Teacher review did not publish exactly one approved question")
+        process = lesson_process(lesson["id"], user=user)
+        export_job = create_lesson_export(lesson["id"], user=user)
+        if export_job.get("status") != "Completed":
+            raise RuntimeError("Mock demo export did not complete")
+        download = download_export(export_job["job_id"], user=user)
+        document = json.loads(download.body)
+        validate_export_document(
+            document,
+            expected_job_id=export_job["job_id"],
+            expected_lesson_id=lesson["id"],
+            expected_schema_version=export_job["schema_version"],
+        )
+        duration = round(time.monotonic() - started, 3)
+        sources = [
+            {
+                "component": "demo_initialization",
+                "source_type": DEMO_SOURCE_TYPE,
+                "source_label": DEMO_SOURCE_LABEL,
+            },
+            {
+                "component": "ai_hint",
+                "source_type": hint["source_type"],
+                "source_label": ai_source_label(hint["source_type"]),
+            },
+            {
+                "component": "ai_variants",
+                "source_type": batch["source_type"],
+                "source_label": batch["source_label"],
+            },
+            {
+                "component": "export",
+                "source_type": document["source_type"],
+                "source_label": document["source_label"],
+            },
+        ]
+        return {
+            "status": "Completed",
+            "demo_mode": "independent_mock",
+            "source_type": DEMO_SOURCE_TYPE,
+            "source_label": DEMO_SOURCE_LABEL,
+            "simulated": True,
+            "evidence_notice": DEMO_EVIDENCE_NOTICE,
+            "completed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "duration_seconds": duration,
+            "time_limit_seconds": DEMO_TIME_LIMIT_SECONDS,
+            "completed_within_15_minutes": duration <= DEMO_TIME_LIMIT_SECONDS,
+            "course": course,
+            "lesson": lesson,
+            "activity": {
+                "id": activity_id,
+                "activity_id": activity_id,
+                "title": activity["title"],
+                "status": activity["status"],
+                "source_type": "teacher",
+                "source_label": "教师创建活动",
+            },
+            "ai_config": config,
+            "students": [dict(row) for row in rows],
+            "hint": {
+                "interaction_id": hint["interaction_id"],
+                "status": hint["status"],
+                "ai_config_version": hint["ai_config_version"],
+                "ai_generated": hint["ai_generated"],
+                "response": hint["response"],
+                "source_type": hint["source_type"],
+                "source_label": ai_source_label(hint["source_type"]),
+            },
+            "submissions": submissions,
+            "variants": {
+                "batch_id": batch["batch_id"],
+                "status": batch["status"],
+                "draft_count": len(drafts),
+                "request_id": batch["request_id"],
+                "source_type": batch["source_type"],
+                "source_label": batch["source_label"],
+                "auto_published": batch["auto_published"],
+                "review_required": batch["review_required"],
+                "draft_question_ids": [draft["question_id"] for draft in drafts],
+                "question_bank_count_before_review": len(bank_before),
+                "question_bank_count_after_review": len(bank_after),
+            },
+            "review": {
+                "question_id": review["question_id"],
+                "decision": review["decision"],
+                "reviewed_version": review["reviewed_version"]["version"],
+                "review_status": review["reviewed_version"]["review_status"],
+                "source_type": review["reviewed_version"]["source_type"],
+                "source_label": review["reviewed_version"]["source_label"],
+                "publishable_version": (
+                    review["publishable_version"]["version"]
+                    if review["publishable_version"]
+                    else None
+                ),
+            },
+            "process_summary": process["summary"],
+            "export": {
+                "job_id": export_job["job_id"],
+                "status": export_job["status"],
+                "schema_version": export_job["schema_version"],
+                "filename": export_job["filename"],
+                "download_url": export_job["download_url"],
+                "schema_valid": True,
+                "source_type": document["source_type"],
+                "source_label": document["source_label"],
+                "summary": document["summary"],
+            },
+            "sources": sources,
+        }
+    except HTTPException as exc:
+        if course_id is not None:
+            try:
+                _cleanup_demo_run(course_id)
+            except Exception:
+                pass
+        raise HTTPException(503, f"Demo initialization failed: {exc.detail}")
+    except Exception as exc:
+        if course_id is not None:
+            try:
+                _cleanup_demo_run(course_id)
+            except Exception:
+                pass
+        raise HTTPException(
+            503, f"Demo initialization failed: {type(exc).__name__}: {exc}"[:500]
+        )
+
+@app.post("/api/v1/demo/initialize", status_code=201)
+def initialize_demo(user=Depends(auth)):
+    role(user, "teacher")
+    return run_independent_demo(user)
 
 @app.get("/",response_class=HTMLResponse,include_in_schema=False)
 def homepage(): return (Path(__file__).parent/"index.html").read_text(encoding="utf-8")
