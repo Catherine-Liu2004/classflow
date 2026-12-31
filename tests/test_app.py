@@ -40,6 +40,38 @@ class SliceTests(unittest.TestCase):
         self.assertEqual(len(self.get(path,self.teacher).json()),2)
         self.assertEqual(self.get(f"/tasks/{self.task}/progress",self.teacher).json()["submitted"],1)
         self.assertEqual(self.get(f"/tasks/{self.task}/progress",self.student).status_code,403)
+    def test_submission_receipt_has_owner_and_server_timestamp(self):
+        self.join()
+        path = f"/tasks/{self.task}/submissions"
+        c = sqlite3.connect(m.DB)
+        student_id = c.execute("SELECT id FROM users WHERE name='student'").fetchone()[0]
+        c.close()
+        # Client-supplied owner fields are ignored; owner is derived from the session.
+        resp = self.post(
+            path,
+            {"answer": "my answer", "idempotency_key": "receipt-1", "student_id": 999},
+            self.student,
+        )
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+        self.assertEqual(data["student_id"], student_id)
+        self.assertEqual(data["attempt"], 1)
+        self.assertFalse(data["replayed"])
+        self.assertRegex(data["submitted_at"], r"^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}")
+
+        replay = self.post(path, {"answer": "my answer", "idempotency_key": "receipt-1"}, self.student)
+        self.assertEqual(replay.status_code, 200)
+        rdata = replay.json()
+        self.assertTrue(rdata["replayed"])
+        self.assertEqual(rdata["id"], data["id"])
+        self.assertEqual(rdata["student_id"], data["student_id"])
+        self.assertEqual(rdata["submitted_at"], data["submitted_at"])
+
+        history = self.get(path, self.student).json()
+        self.assertEqual(len(history), 1)
+        self.assertEqual(history[0]["student_id"], student_id)
+        self.assertEqual(history[0]["submitted_at"], data["submitted_at"])
+        self.assertEqual(self.get(path, self.outsider).status_code, 403)
     def test_student_isolation(self):
         self.join(); self.post(f"/courses/{self.course}/join",{},self.outsider)
         path=f"/tasks/{self.task}/submissions"
