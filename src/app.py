@@ -186,17 +186,32 @@ def student_tasks(user=Depends(auth)):
             """
             SELECT t.id AS task_id, t.title, t.status, t.deadline,
                    t.lesson_id, l.title AS lesson_title,
-                   c.id AS course_id, c.name AS course_name
+                   c.id AS course_id, c.name AS course_name,
+                   s.id AS latest_submission_id,
+                   s.attempt AS latest_attempt,
+                   s.submitted_at AS latest_submitted_at,
+                   (SELECT COUNT(*) FROM submissions x
+                    WHERE x.task_id=t.id AND x.student_id=e.student_id) AS submission_count
             FROM tasks t
             JOIN courses c ON c.id = t.course_id
             LEFT JOIN lessons l ON l.id = t.lesson_id
             JOIN enrollments e ON e.course_id = c.id
+            LEFT JOIN submissions s ON s.id = (
+                SELECT x.id FROM submissions x
+                WHERE x.task_id=t.id AND x.student_id=e.student_id
+                ORDER BY x.attempt DESC, x.id DESC LIMIT 1
+            )
             WHERE e.student_id = ? AND t.status = 'Published'
             ORDER BY c.id, t.id
             """,
             (user["id"],),
         ).fetchall()
-        return [dict(r) for r in rows]
+        items = []
+        for row in rows:
+            item = dict(row)
+            item["submitted"] = item["latest_submission_id"] is not None
+            items.append(item)
+        return items
 
 @app.post("/api/v1/courses/{course_id}/tasks",status_code=201)
 def publish(course_id:int,x:TaskInput,user=Depends(auth)):
