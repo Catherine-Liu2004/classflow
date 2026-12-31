@@ -298,7 +298,19 @@ def history(task_id:int,user=Depends(auth)):
         params=[task_id]
         if user["role"]=="student":
             sql+=" AND student_id=?";params.append(user["id"])
-        return [dict(r) for r in c.execute(sql+" ORDER BY id",params)]
+        rows=c.execute(sql+" ORDER BY submitted_at, id",params).fetchall()
+        if user["role"]=="student":
+            # A student response has no student identifiers or other students' rows.
+            return [
+                {
+                    "id": row["id"],
+                    "answer": row["answer"],
+                    "attempt": row["attempt"],
+                    "submitted_at": row["submitted_at"],
+                }
+                for row in rows
+            ]
+        return [dict(row) for row in rows]
 
 @app.get("/api/v1/tasks/{task_id}/progress")
 def progress(task_id:int,user=Depends(auth)):

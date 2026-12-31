@@ -69,7 +69,7 @@ class SliceTests(unittest.TestCase):
 
         history = self.get(path, self.student).json()
         self.assertEqual(len(history), 1)
-        self.assertEqual(history[0]["student_id"], student_id)
+        self.assertNotIn("student_id", history[0])
         self.assertEqual(history[0]["submitted_at"], data["submitted_at"])
         self.assertEqual(self.get(path, self.outsider).status_code, 403)
     def test_student_isolation(self):
@@ -181,6 +181,31 @@ class SliceTests(unittest.TestCase):
     def test_health_and_ui(self):
         self.assertEqual(self.client.get("/health").json()["status"],"ok")
         self.assertIn("ClassFlow",self.client.get("/").text)
+    def test_history_is_time_ordered_and_student_scoped(self):
+        self.join()
+        self.post(f"/courses/{self.course}/join", {}, self.outsider)
+        path = f"/tasks/{self.task}/submissions"
+        one = self.post(path, {"answer": "first", "idempotency_key": "h1"}, self.student).json()
+        two = self.post(path, {"answer": "second", "idempotency_key": "h2"}, self.student)
+        other = self.post(path, {"answer": "private other", "idempotency_key": "other"}, self.outsider)
+        self.assertEqual(two.status_code, 200)
+        self.assertEqual(other.status_code, 200)
+        # Make the later-numbered record older; ordering must follow submitted_at.
+        c = sqlite3.connect(m.DB)
+        c.execute("UPDATE submissions SET submitted_at=? WHERE id=?", ("2026-01-01 00:00:02", one["id"]))
+        c.execute("UPDATE submissions SET submitted_at=? WHERE id=?", ("2026-01-01 00:00:01", two.json()["id"]))
+        c.commit(); c.close()
+        rows = self.get(path, self.student).json()
+        self.assertEqual([row["answer"] for row in rows], ["second", "first"])
+        self.assertEqual([row["attempt"] for row in rows], [2, 1])
+        for row in rows:
+            self.assertNotIn("student_id", row)
+            self.assertTrue(row["submitted_at"])
+        teacher_rows = self.get(path, self.teacher).json()
+        self.assertEqual(len(teacher_rows), 3)
+        self.assertIn("student_id", teacher_rows[0])
+        self.assertIn("private other", [row["answer"] for row in teacher_rows])
+        self.assertEqual(self.get(path, self.outsider).json()[0]["answer"], "private other")
 
 
 class MigrationTests(unittest.TestCase):
