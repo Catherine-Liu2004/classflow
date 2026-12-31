@@ -2,7 +2,7 @@
 import os, sqlite3, secrets, hashlib, hmac, json
 from contextlib import contextmanager, asynccontextmanager
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from fastapi import FastAPI, HTTPException, Header, Depends
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
@@ -44,6 +44,10 @@ def initialize():
         CREATE TABLE IF NOT EXISTS question_versions(id INTEGER PRIMARY KEY, question_id INTEGER NOT NULL REFERENCES questions(id), version INTEGER NOT NULL, content_json TEXT NOT NULL, knowledge_point TEXT NOT NULL, level TEXT NOT NULL, question_type TEXT NOT NULL, review_status TEXT NOT NULL DEFAULT 'Draft', publishable INTEGER NOT NULL DEFAULT 0, source_type TEXT NOT NULL DEFAULT 'mock', source_label TEXT NOT NULL DEFAULT 'Mock AI（模拟）', generation_batch_id INTEGER REFERENCES ai_generation_batches(id), source_question_id INTEGER REFERENCES questions(id), created_by INTEGER NOT NULL REFERENCES users(id), created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, reviewed_by INTEGER REFERENCES users(id), reviewed_at TEXT, review_comment TEXT, UNIQUE(question_id, version));
         CREATE INDEX IF NOT EXISTS idx_question_versions_batch ON question_versions(generation_batch_id);
         """)
+        # Lightweight migration for databases created before US-017 added version lineage.
+        question_version_columns = {row["name"] for row in c.execute("PRAGMA table_info(question_versions)")}
+        if "parent_version_id" not in question_version_columns:
+            c.execute("ALTER TABLE question_versions ADD COLUMN parent_version_id INTEGER REFERENCES question_versions(id)")
         # Lightweight migration for databases created before US-088 added versioned AI rules.
         config_columns = {row["name"] for row in c.execute("PRAGMA table_info(ai_configs)")}
         if "scoring_rule" not in config_columns:
@@ -109,6 +113,16 @@ class VariantInput(BaseModel):
     question_type: Literal["single_choice", "short_answer"] = "single_choice"
     source_question_id: int | None = None
     request_id: str | None = Field(default=None, min_length=1, max_length=100)
+class QuestionEditInput(BaseModel):
+    base_version: int = Field(ge=1)
+    content: dict[str, Any]
+    knowledge_point: str | None = Field(default=None, min_length=1, max_length=200)
+    level: Literal["easy", "medium", "hard"] | None = None
+    question_type: Literal["single_choice", "short_answer"] | None = None
+class QuestionReviewInput(BaseModel):
+    version: int = Field(ge=1)
+    decision: Literal["approve", "reject"]
+    comment: str | None = Field(default=None, max_length=1000)
 
 def auth(authorization: str | None=Header(default=None)):
     if not authorization or not authorization.startswith("Bearer "): raise HTTPException(401,"Authentication required")
@@ -224,8 +238,10 @@ def ai_interaction_rows(c, activity_id: int, student_id: int | None = None):
 
 def question_version_payload(row) -> dict:
     return {
+        "version_id": row["id"],
         "question_id": row["question_id"],
         "version": row["version"],
+        "parent_version_id": row["parent_version_id"],
         "content": json.loads(row["content_json"]),
         "knowledge_point": row["knowledge_point"],
         "level": row["level"],
@@ -275,6 +291,89 @@ def variant_batch_payload(c, batch, replayed: bool = False) -> dict:
         "drafts": drafts,
         "replayed": replayed,
     }
+
+def question_access(c, question_id: int, user):
+    question = c.execute(
+        """
+        SELECT q.*, c.teacher_id FROM questions q
+        JOIN courses c ON c.id=q.course_id WHERE q.id=?
+        """,
+        (question_id,),
+    ).fetchone()
+    if not question:
+        raise HTTPException(404, "Question not found")
+    if user["role"] != "teacher" or question["teacher_id"] != user["id"]:
+        raise HTTPException(403, "Role forbidden")
+    return question
+
+def validate_question_content(content: dict, question_type: str) -> dict:
+    if not isinstance(content, dict):
+        raise HTTPException(422, "content must be an object")
+
+    def required_text(key: str, max_length: int) -> str:
+        value = content.get(key)
+        if not isinstance(value, str) or not value.strip():
+            raise HTTPException(422, f"content.{key} is required")
+        value = value.strip()
+        if len(value) > max_length:
+            raise HTTPException(422, f"content.{key} is too long")
+        return value
+
+    def optional_text(key: str, max_length: int) -> str:
+        value = content.get(key, "")
+        if value is None:
+            return ""
+        if not isinstance(value, str):
+            raise HTTPException(422, f"content.{key} must be a string")
+        value = value.strip()
+        if len(value) > max_length:
+            raise HTTPException(422, f"content.{key} is too long")
+        return value
+
+    normalized: dict[str, Any] = {}
+    if question_type == "single_choice":
+        normalized["stem"] = required_text("stem", 5000)
+        options = content.get("options")
+        if not isinstance(options, list) or not 2 <= len(options) <= 8:
+            raise HTTPException(422, "content.options must contain 2 to 8 choices")
+        cleaned_options = []
+        for option in options:
+            if not isinstance(option, str) or not option.strip():
+                raise HTTPException(422, "each option must be a non-empty string")
+            option = option.strip()
+            if len(option) > 1000:
+                raise HTTPException(422, "each option must be at most 1000 characters")
+            cleaned_options.append(option)
+        normalized["options"] = cleaned_options
+        answer = content.get("answer")
+        if not isinstance(answer, str) or len(answer.strip()) != 1:
+            raise HTTPException(422, "content.answer must be a single option letter")
+        answer = answer.strip().upper()
+        if answer not in "ABCDEFGH"[: len(cleaned_options)]:
+            raise HTTPException(422, "content.answer is outside the available options")
+        normalized["answer"] = answer
+        normalized["explanation"] = optional_text("explanation", 2000)
+    elif question_type == "short_answer":
+        normalized["stem"] = required_text("stem", 5000)
+        normalized["reference_answer"] = required_text("reference_answer", 2000)
+        normalized["explanation"] = optional_text("explanation", 2000)
+    else:
+        raise HTTPException(422, "Unsupported question type")
+    label = optional_text("generated_label", 100)
+    if label:
+        normalized["generated_label"] = label
+    return normalized
+
+def published_version_payload(c, question_id: int):
+    row = c.execute(
+        """
+        SELECT * FROM question_versions
+        WHERE question_id=? AND publishable=1 AND review_status='Approved'
+        ORDER BY version DESC LIMIT 1
+        """,
+        (question_id,),
+    ).fetchone()
+    return question_version_payload(row) if row else None
 
 @app.get("/health")
 def health(): return {"status":"ok","mode":"synthetic-demo"}
@@ -568,6 +667,159 @@ def question_bank(course_id:int, user=Depends(auth)):
             (course_id,),
         ).fetchall()
         return [question_version_payload(row) for row in rows]
+
+@app.get("/api/v1/courses/{course_id}/questions")
+def list_course_questions(course_id:int, review_status:str|None=None, user=Depends(auth)):
+    role(user,"teacher")
+    allowed_statuses = {"Draft", "Approved", "Rejected", "Superseded"}
+    if review_status is not None and review_status not in allowed_statuses:
+        raise HTTPException(422, "Invalid review_status")
+    with db() as c:
+        access(c, course_id, user)
+        rows = c.execute(
+            """
+            SELECT qv.* FROM question_versions qv
+            JOIN questions q ON q.id=qv.question_id
+            WHERE q.course_id=?
+              AND qv.version=(SELECT MAX(version) FROM question_versions WHERE question_id=qv.question_id)
+            ORDER BY qv.id
+            """,
+            (course_id,),
+        ).fetchall()
+        items = [question_version_payload(row) for row in rows]
+        if review_status is not None:
+            items = [item for item in items if item["review_status"] == review_status]
+        return items
+
+@app.get("/api/v1/questions/{question_id}")
+def get_question(question_id:int, user=Depends(auth)):
+    with db() as c:
+        question = question_access(c, question_id, user)
+        versions = [
+            question_version_payload(row)
+            for row in c.execute(
+                "SELECT * FROM question_versions WHERE question_id=? ORDER BY version",
+                (question_id,),
+            )
+        ]
+        return {
+            "question_id": question_id,
+            "course_id": question["course_id"],
+            "latest_version": versions[-1]["version"] if versions else None,
+            "publishable_version": published_version_payload(c, question_id),
+            "versions": versions,
+        }
+
+@app.post("/api/v1/questions/{question_id}/versions", status_code=201)
+def edit_question(question_id:int, x:QuestionEditInput, user=Depends(auth)):
+    with db() as c:
+        question_access(c, question_id, user)
+        c.execute("BEGIN IMMEDIATE")
+        latest = c.execute(
+            "SELECT * FROM question_versions WHERE question_id=? ORDER BY version DESC LIMIT 1",
+            (question_id,),
+        ).fetchone()
+        if not latest:
+            raise HTTPException(404, "Question version not found")
+        if x.base_version != latest["version"]:
+            raise HTTPException(409, f"Question version conflict: latest version is {latest['version']}")
+        knowledge_point = (
+            x.knowledge_point.strip() if x.knowledge_point is not None else latest["knowledge_point"]
+        )
+        if not knowledge_point:
+            raise HTTPException(422, "Knowledge point is required")
+        question_type = x.question_type or latest["question_type"]
+        level = x.level or latest["level"]
+        content = validate_question_content(x.content, question_type)
+        source_label = (
+            "教师编辑（基于 Mock 草稿）"
+            if latest["source_type"] in ("mock", "teacher_edited")
+            else "教师编辑"
+        )
+        new_version = latest["version"] + 1
+        version_id = c.execute(
+            """
+            INSERT INTO question_versions(
+                question_id, version, parent_version_id, content_json, knowledge_point, level,
+                question_type, review_status, publishable, source_type, source_label,
+                generation_batch_id, source_question_id, created_by
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                question_id, new_version, latest["id"], json.dumps(content, ensure_ascii=False),
+                knowledge_point, level, question_type, "Draft", 0, "teacher_edited",
+                source_label, None, latest["source_question_id"], user["id"],
+            ),
+        ).lastrowid
+        row = c.execute("SELECT * FROM question_versions WHERE id=?", (version_id,)).fetchone()
+        return question_version_payload(row)
+
+@app.post("/api/v1/questions/{question_id}/review")
+def review_question(question_id:int, x:QuestionReviewInput, user=Depends(auth)):
+    with db() as c:
+        question_access(c, question_id, user)
+        c.execute("BEGIN IMMEDIATE")
+        latest = c.execute(
+            "SELECT * FROM question_versions WHERE question_id=? ORDER BY version DESC LIMIT 1",
+            (question_id,),
+        ).fetchone()
+        if not latest:
+            raise HTTPException(404, "Question version not found")
+        row = c.execute(
+            "SELECT * FROM question_versions WHERE question_id=? AND version=?",
+            (question_id, x.version),
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, "Question version not found")
+        if x.version != latest["version"]:
+            raise HTTPException(409, f"Question version conflict: latest version is {latest['version']}")
+        comment = x.comment.strip() if x.comment else None
+        if comment == "":
+            comment = None
+        if x.decision == "approve":
+            if row["review_status"] != "Draft":
+                raise HTTPException(
+                    409, f"Only draft versions can be approved (current status: {row['review_status']})"
+                )
+            c.execute(
+                """
+                UPDATE question_versions
+                SET publishable=0,
+                    review_status=CASE WHEN review_status='Approved' THEN 'Superseded' ELSE review_status END
+                WHERE question_id=? AND id<>? AND publishable=1
+                """,
+                (question_id, row["id"]),
+            )
+            c.execute(
+                """
+                UPDATE question_versions
+                SET review_status='Approved', publishable=1, reviewed_by=?, reviewed_at=CURRENT_TIMESTAMP,
+                    review_comment=?
+                WHERE id=?
+                """,
+                (user["id"], comment, row["id"]),
+            )
+        else:
+            if row["review_status"] != "Draft":
+                raise HTTPException(
+                    409, f"Only draft versions can be rejected (current status: {row['review_status']})"
+                )
+            c.execute(
+                """
+                UPDATE question_versions
+                SET review_status='Rejected', publishable=0, reviewed_by=?, reviewed_at=CURRENT_TIMESTAMP,
+                    review_comment=?
+                WHERE id=?
+                """,
+                (user["id"], comment, row["id"]),
+            )
+        updated = c.execute("SELECT * FROM question_versions WHERE id=?", (row["id"],)).fetchone()
+        return {
+            "question_id": question_id,
+            "decision": x.decision,
+            "reviewed_version": question_version_payload(updated),
+            "publishable_version": published_version_payload(c, question_id),
+        }
 
 @app.post("/api/v1/activities/{activity_id}/hints")
 def request_hint(activity_id:int, x:HintInput, user=Depends(auth)):
