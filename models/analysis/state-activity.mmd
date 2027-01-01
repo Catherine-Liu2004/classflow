@@ -1,0 +1,15 @@
+stateDiagram-v2
+[*] --> Draft
+Draft --> Configured : 关联资料、题目和顺序
+Configured --> Published : 教师发布
+Configured --> Draft : 配置校验失败/退回修改
+Published --> InProgress : 课堂开始/学生开始作答
+Published --> Suspended : 教师暂停
+InProgress --> Suspended : 教师暂停或课堂中断
+Suspended --> InProgress : 恢复活动
+InProgress --> Completed : 教师结束活动
+Published --> Cancelled : 教师撤销
+Suspended --> Cancelled : 教师撤销
+Completed --> Archived : 课时归档
+Archived --> [*]
+Cancelled --> [*]

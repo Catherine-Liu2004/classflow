@@ -1,0 +1,27 @@
+sequenceDiagram
+autonumber
+actor A as 教师
+participant UI as ClassFlow 前端
+participant API as 业务 API
+participant S as 导出服务
+participant DB as 数据库
+A->>UI: 选择课时并发起导出
+UI->>API: 提交用例请求
+API->>API: 身份认证与权限校验
+alt 权限或参数校验失败
+ API-->>UI: 返回校验错误
+ UI-->>A: 无权/参数错误拒绝；生成或存储失败允许重试
+else 校验通过
+ API->>S: 执行业务操作
+ S->>DB: 读取/写入业务数据
+ DB-->>S: 返回数据结果
+ alt 业务成功
+  S-->>API: 校验权限、数据范围和 Schema 版本
+  API-->>UI: 生成并校验 JSON，返回下载地址
+  UI-->>A: 展示处理结果
+ else 业务/依赖异常
+  S-->>API: 返回异常及错误码
+  API-->>UI: 返回错误/重试状态
+  UI-->>A: 无权/参数错误拒绝；生成或存储失败允许重试
+ end
+end

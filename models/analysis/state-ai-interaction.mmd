@@ -1,0 +1,21 @@
+stateDiagram-v2
+[*] --> Requested
+Requested --> PermissionChecked : 服务端收到请求
+PermissionChecked --> Rejected : AI 权限关闭/角色无权
+PermissionChecked --> Processing : 权限通过
+Processing --> Responded : 外部 AI 返回成功
+Processing --> Timeout : 请求超时
+Processing --> ServiceFailed : 服务不可用/返回错误
+Timeout --> Processing : 在重试策略允许时重试
+ServiceFailed --> Processing : 重试成功
+Timeout --> Failed : 超过重试阈值
+ServiceFailed --> Failed : 超过重试阈值
+Responded --> Persisted : 保存请求、响应及上下文
+Persisted --> [*]
+Rejected --> [*]
+Failed --> Persisted : 保存失败状态和错误信息
+Failed --> [*]
+note right of Rejected
+权限校验失败时不得转发
+至外部 AI 服务。
+end note

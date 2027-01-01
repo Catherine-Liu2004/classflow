@@ -1,0 +1,12 @@
+flowchart LR
+ UI[Teacher / Student] --> API[AI routes]
+ API --> CONF[Authorization & config]
+ API --> S[AIInteractionService]
+ S --> CONF
+ S --> STORE[Interaction repository]
+ S --> PORT[AIAdapter interface]
+ PORT --> MOCK[Mock adapter]
+ PORT --> REMOTE[External adapter timeout]
+ S --> Q[Question draft & review]
+ STORE --> DB[(Database)]
+ Q --> DB

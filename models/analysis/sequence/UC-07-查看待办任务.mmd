@@ -1,0 +1,27 @@
+sequenceDiagram
+autonumber
+actor 学生 as 参与者
+participant UI as ClassFlow 前端
+participant API as 业务 API
+participant SVC as 任务服务
+participant DB as 数据库
+学生->>UI: 打开任务列表
+UI->>API: 提交 查看待办任务 请求
+API->>API: 身份认证与权限校验
+alt 权限或参数校验失败
+  API-->>UI: 返回校验错误
+  UI-->>学生: 未加入课程、无任务或查询失败时显示空态/错误
+else 校验通过
+  API->>SVC: 执行业务操作
+  SVC->>DB: 读取/写入业务数据
+  DB-->>SVC: 返回数据结果
+  alt 业务处理成功
+    SVC-->>API: 按当前学生身份查询已发布任务
+    API-->>UI: 返回任务及状态列表
+    UI-->>学生: 展示处理结果
+  else 业务或依赖异常
+    SVC-->>API: 返回异常及错误码
+    API-->>UI: 返回可识别错误/重试状态
+    UI-->>学生: 未加入课程、无任务或查询失败时显示空态/错误
+  end
+end
