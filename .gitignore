@@ -221,3 +221,8 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Local ClassFlow runtime data and export artifacts
+classflow-exports/
+classflow-demo-exports/
+classflow-demo.db*
