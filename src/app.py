@@ -1552,7 +1552,9 @@ def request_hint(activity_id:int, x:HintInput, user=Depends(auth)):
                 "INSERT INTO ai_interactions(task_id, student_id, prompt, response, status, source_type, ai_config_version, asked_at) VALUES (?,?,?,?,?,?,?,CURRENT_TIMESTAMP)",
                 (activity_id, user["id"], x.prompt, None, "Rejected", "mock", cfg_version),
             )
-            c.commit()  # Persist the audit row even though the request returns 403.
+            # The request is rejected, but its audit record must still survive the
+            # rollback performed by the db() context manager for HTTPException.
+            c.commit()
             raise HTTPException(403, "AI is disabled for this activity")
         # Pending
         cur = c.execute(
