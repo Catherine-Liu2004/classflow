@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ClassFlow 课堂演示</title>
+<style>
+body{font:16px system-ui;color:#182d37;background:#f4f7f7;max-width:850px;margin:36px auto;padding:0 20px}
+section{background:white;border:1px solid #d8e1e2;border-radius:12px;padding:20px;margin:14px 0}
+input,button,textarea{font:inherit;padding:10px;border:1px solid #b3c8c9;border-radius:6px;margin:4px}
+button{background:#176d70;color:white;cursor:pointer}
+pre{white-space:pre-wrap;background:#edf4f4;padding:12px}
+small{color:#59676b}
+#connection{font-weight:600}
+</style>
+<h1>ClassFlow · 课堂工作台</h1>
+<small>合成数据演示 · v0.1.0 候选 · 请勿用于真实学生数据</small>
+<p id="connection">在线</p>
+<section>
+  <h2>登录</h2>
+  <input id="u" value="teacher" placeholder="账号">
+  <input id="p" value="teacher-demo" type="password">
+  <button onclick="login()">登录</button>
+  <button onclick="logout()">退出</button>
+  <p id="role"></p>
+</section>
+<section id="teacher" hidden>
+  <h2>教师 · 创建与发布</h2>
+  <input id="cn" placeholder="课程名称">
+  <button onclick="call('/courses','POST',{name:cn.value})">创建课程</button>
+  <input id="tt" placeholder="任务内容">
+  <button onclick="call('/courses/'+cid.value+'/tasks','POST',{title:tt.value})">发布任务</button>
+  <button onclick="call('/tasks/'+tid.value+'/progress')">课堂进度</button>
+</section>
+<section id="student" hidden>
+  <h2>学生 · 加入与作答</h2>
+  <button onclick="call('/courses/'+cid.value+'/join','POST')">加入课程</button>
+  <textarea id="ans" placeholder="输入答案"></textarea>
+  <button onclick="submit(false)">提交新答案</button>
+  <button onclick="retryPending()">重试未确认提交</button>
+  <button onclick="refreshStudentState()">刷新我的任务状态</button>
+  <small>未确认的答案和幂等键保存在本标签页；刷新或重连后会用同一幂等键重试，不会重复提交。</small>
+</section>
+<section>
+  <h2>课程与任务</h2>
+  <button onclick="call('/courses')">我的课程</button>
+  <label>课程ID<input id="cid" type="number" min="1" value="1"></label>
+  <button onclick="call('/courses/'+cid.value+'/tasks')">任务列表</button>
+  <label>任务ID<input id="tid" type="number" min="1" value="1"></label>
+  <button onclick="call('/tasks/'+tid.value+'/submissions')">查看作答历史</button>
+  <pre id="out">请登录。教师演示账号 teacher / teacher-demo；学生 student / student-demo。</pre>
+</section>
+<script>
+const TOKEN_KEY = 'classflow.token';
+const ROLE_KEY = 'classflow.role';
+const PENDING_KEY = 'classflow.pending-submission';
+let token = sessionStorage.getItem(TOKEN_KEY) || '';
+let currentRole = sessionStorage.getItem(ROLE_KEY) || '';
+let pending = loadPending();
+
+function loadPending() {
+  try { return JSON.parse(localStorage.getItem(PENDING_KEY) || 'null'); }
+  catch (error) { return null; }
+}
+function savePending(value) {
+  pending = value;
+  if (value) localStorage.setItem(PENDING_KEY, JSON.stringify(value));
+  else localStorage.removeItem(PENDING_KEY);
+}
+function showRole() {
+  teacher.hidden = currentRole !== 'teacher';
+  student.hidden = currentRole !== 'student';
+  role.textContent = currentRole === 'teacher' ? '教师已登录' : currentRole === 'student' ? '学生已登录' : '未登录';
+}
+async function request(path, method, body) {
+  try {
+    const response = await fetch('/api/v1' + path, {
+      method: method || 'GET',
+      headers: {'Content-Type': 'application/json', ...(token ? {Authorization: 'Bearer ' + token} : {})},
+      ...(body !== undefined ? {body: JSON.stringify(body)} : {})
+    });
+    let data = null;
+    try { data = await response.json(); } catch (error) {}
+    return {ok: response.ok, status: response.status, data};
+  } catch (error) {
+    return {ok: false, network: true};
+  }
+}
+async function call(path, method = 'GET', body) {
+  const result = await request(path, method, body);
+  if (result.network) {
+    out.textContent = '连接失败；已确认的数据仍在服务器上，可刷新或重连后恢复。';
+    return null;
+  }
+  out.textContent = JSON.stringify(result.data, null, 2);
+  return result.ok ? result.data : null;
+}
+async function login() {
+  const result = await request('/login', 'POST', {username: u.value, password: p.value});
+  if (!result.ok) {
+    out.textContent = result.network ? '连接失败，请重试' : '登录失败';
+    return;
+  }
+  token = result.data.token;
+  currentRole = result.data.role;
+  sessionStorage.setItem(TOKEN_KEY, token);
+  sessionStorage.setItem(ROLE_KEY, currentRole);
+  showRole();
+  out.textContent = '登录成功';
+  await restoreState();
+}
+function logout() {
+  token = '';
+  currentRole = '';
+  sessionStorage.removeItem(TOKEN_KEY);
+  sessionStorage.removeItem(ROLE_KEY);
+  savePending(null);
+  showRole();
+  out.textContent = '已退出';
+}
+async function refreshStudentState() {
+  if (currentRole !== 'student') return null;
+  const data = await call('/student/tasks');
+  if (data && pending && data.some(item => String(item.task_id) === String(pending.task_id))) {
+    out.textContent = '存在未确认提交；联网后将自动重试。\n' + JSON.stringify(data, null, 2);
+  }
+  return data;
+}
+async function restoreState() {
+  if (currentRole === 'student') {
+    await refreshStudentState();
+    if (pending) await retryPending();
+  } else if (currentRole === 'teacher') {
+    await call('/courses');
+  }
+}
+async function submit(retry) {
+  if (!retry) {
+    if (!ans.value) {
+      out.textContent = '请先输入答案';
+      return;
+    }
+    savePending({task_id: String(tid.value), answer: ans.value, idempotency_key: crypto.randomUUID()});
+  }
+  await retryPending();
+}
+async function retryPending() {
+  if (!pending) {
+    out.textContent = '没有待重试的提交';
+    return;
+  }
+  out.textContent = '正在提交，请保持页面打开……';
+  const attempt = pending;
+  const result = await request('/tasks/' + attempt.task_id + '/submissions', 'POST', {
+    answer: attempt.answer,
+    idempotency_key: attempt.idempotency_key
+  });
+  if (result.ok) {
+    savePending(null);
+    out.textContent = '提交已确认：' + JSON.stringify(result.data, null, 2);
+    if (currentRole === 'student') await refreshStudentState();
+    return;
+  }
+  if (result.network || result.status >= 500) {
+    out.textContent = '网络中断，提交尚未确认；答案已保存在本标签页，重连后会自动用原幂等键重试。';
+    return;
+  }
+  // 4xx is a definitive answer from the server. A 409/422 key conflict must not auto-retry forever.
+  savePending(null);
+  out.textContent = '提交被拒绝（' + result.status + '）：' + JSON.stringify(result.data);
+}
+window.addEventListener('online', () => {
+  connection.textContent = '在线';
+  if (token && pending) retryPending();
+});
+window.addEventListener('offline', () => { connection.textContent = '离线 · 已确认数据在服务器，未确认提交保留在本机'; });
+if (!navigator.onLine) connection.textContent = '离线 · 已确认数据在服务器，未确认提交保留在本机';
+showRole();
+if (token) restoreState();
+</script>
+</html>

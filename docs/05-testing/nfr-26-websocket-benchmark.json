@@ -1,0 +1,35 @@
+{
+  "issue": "#26 / NFR-03 (AT-NUC-03)",
+  "date": "2026-12-31T14:27:51+0800",
+  "environment": {
+    "platform": "Windows-11-10.0.26300-SP0",
+    "logical_cpus": 18,
+    "python": "3.12.10",
+    "server_workers": 1,
+    "server_push_poll_interval_ms": 200,
+    "websocket_library": "15.0.1"
+  },
+  "workload": {
+    "websocket_connections": 50,
+    "submissions_pushed": 1,
+    "target_ms": 1000
+  },
+  "all_connections_received_update": true,
+  "missing_updates": 0,
+  "latency_from_request_start_ms": {
+    "min": 140.31,
+    "p50": 183.01,
+    "p95": 251.24,
+    "max": 296.64
+  },
+  "latency_from_submit_response_ms": {
+    "p50": 53.33,
+    "p95": 121.56,
+    "max": 166.96
+  },
+  "http_submit_status": 200,
+  "passed_local_targets": {
+    "all_50_connections_received": true,
+    "p95_at_most_1000ms": true
+  }
+}
