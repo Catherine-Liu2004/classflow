@@ -3,7 +3,7 @@
   "info": {
     "title": "ClassFlow candidate API",
     "version": "0.1.0",
-    "description": "Implemented first slice; Planned operations are contract candidates awaiting review. No real student data."
+    "description": "ClassFlow candidate API. First classroom slice plus B-series endpoints implemented in candidate PRs; operations marked Planned are contract candidates awaiting later increments. WebSocket progress: /api/v1/ws/tasks/{task_id}/progress?token=... (teacher only). No real student data."
   },
   "servers": [
     {
@@ -107,7 +107,8 @@
               }
             }
           }
-        }
+        },
+        "description": "Teacher creates an owned course."
       },
       "get": {
         "summary": "List courses",
@@ -186,7 +187,7 @@
     },
     "/api/v1/courses/{course_id}/tasks": {
       "post": {
-        "summary": "Publish task",
+        "summary": "Publish task with optional deadline and lesson",
         "responses": {
           "201": {
             "description": "Success"
@@ -227,6 +228,17 @@
                 "properties": {
                   "title": {
                     "type": "string"
+                  },
+                  "deadline": {
+                    "type": "string",
+                    "format": "date-time",
+                    "maxLength": 50,
+                    "nullable": true
+                  },
+                  "lesson_id": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "nullable": true
                   }
                 }
               }
@@ -242,7 +254,8 @@
               "type": "integer"
             }
           }
-        ]
+        ],
+        "description": "Course teacher only. deadline accepts ISO-8601 date/datetime (invalid values are 422). lesson_id must belong to the course; omitted creates/reuses the course default lesson. Returns the published task with deadline and lesson_id."
       },
       "get": {
         "summary": "List published tasks",
@@ -283,7 +296,8 @@
               "type": "integer"
             }
           }
-        ]
+        ],
+        "description": "Teachers and enrolled students list Published tasks in this authorized course, with deadline and lesson_id."
       }
     },
     "/api/v1/tasks/{task_id}/submissions": {
@@ -348,7 +362,8 @@
               "type": "integer"
             }
           }
-        ]
+        ],
+        "description": "Enrolled student only. Server appends an independent attempt and returns id, student_id, attempt, submitted_at, replayed. Same key+answer returns the original receipt/time even after reconnect; same key with a different answer is 409."
       },
       "get": {
         "summary": "Read authorized history",
@@ -389,7 +404,8 @@
               "type": "integer"
             }
           }
-        ]
+        ],
+        "description": "Teacher of the course sees all attempts ordered by submitted_at,id. A student sees only their own attempts, ordered the same way, without student_id."
       }
     },
     "/api/v1/tasks/{task_id}/progress": {
@@ -432,7 +448,8 @@
               "type": "integer"
             }
           }
-        ]
+        ],
+        "description": "Course teacher only. Snapshot: total/submitted/pending distinct enrolled students, completion_rate, last_submitted_at, and latest_submissions (up to 5, newest first). updated_at is UTC. A live snapshot is also pushed on WebSocket /api/v1/ws/tasks/{task_id}/progress?token=<session>."
       }
     },
     "/api/v1/lessons/{lesson_id}/activities": {
@@ -758,7 +775,7 @@
     },
     "/api/v1/lessons/{lesson_id}/self-assessments": {
       "post": {
-        "summary": "Planned: self assessment",
+        "summary": "Submit a lesson self-assessment",
         "responses": {
           "201": {
             "description": "Success"
@@ -805,6 +822,46 @@
             }
           }
         },
+        "parameters": [
+          {
+            "in": "path",
+            "name": "lesson_id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "description": "Enrolled student only. Appends an independent self-assessment (id, lesson_id, student_id from session, content, submitted_at, course_id). Student identity supplied in the body is ignored; not a task submission."
+      },
+      "get": {
+        "summary": "List lesson self-assessments",
+        "description": "Enrolled students see only their own records; the course teacher sees all students' records. Newest first; unknown lesson 404 and non-members 403.",
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "description": "Unauthenticated"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "State conflict"
+          },
+          "422": {
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
         "parameters": [
           {
             "in": "path",
@@ -902,6 +959,599 @@
           }
         ]
       }
+    },
+    "/api/v1/courses/{course_id}/lessons": {
+      "get": {
+        "summary": "List lessons in an authorized course",
+        "description": "Teachers and enrolled students can list lessons; task_count includes all tasks in the lesson.",
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "description": "Unauthenticated"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "State conflict"
+          },
+          "422": {
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "course_id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ]
+      },
+      "post": {
+        "summary": "Create a lesson",
+        "description": "Course teacher only. Blank titles are 422.",
+        "responses": {
+          "201": {
+            "description": "Success"
+          },
+          "401": {
+            "description": "Unauthenticated"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "State conflict"
+          },
+          "422": {
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LessonInput"
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "in": "path",
+            "name": "course_id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ]
+      }
+    },
+    "/api/v1/student/tasks": {
+      "get": {
+        "summary": "List student's published tasks with recovery state",
+        "description": "Student only. Returns Published tasks from joined courses with deadline, lesson info, submitted, submission_count, latest_submission_id, latest_attempt and latest_submitted_at. Other students' tasks and enrollments are never included.",
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "description": "Unauthenticated"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "State conflict"
+          },
+          "422": {
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/tasks/{task_id}/students/{student_id}/submissions": {
+      "get": {
+        "summary": "Teacher view of one student's answer history",
+        "description": "Course teacher only. Student must be enrolled and have at least one answer for this task; returns ordered attempts with feedback[] records and published_at. Other teachers 403, students 403, unknown/unsubmitted 404.",
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "description": "Unauthenticated"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "State conflict"
+          },
+          "422": {
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "student_id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ]
+      }
+    },
+    "/api/v1/submissions/{submission_id}/feedback": {
+      "post": {
+        "summary": "Publish teacher feedback for a submission",
+        "description": "Course teacher only. Appends a grading record; score is 0..100 and optional; error_tags are trimmed/deduplicated. The feedback is visible only to the submitting student (and authorized teacher).",
+        "responses": {
+          "201": {
+            "description": "Success"
+          },
+          "401": {
+            "description": "Unauthenticated"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "State conflict"
+          },
+          "422": {
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FeedbackInput"
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "in": "path",
+            "name": "submission_id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ]
+      }
+    },
+    "/api/v1/student/feedback": {
+      "get": {
+        "summary": "List the current student's own published feedback",
+        "description": "Student only. Newest first; each record includes feedback, score, error_tags, published_at, submission_id, attempt, task_id/title and course_id/name. Filters only narrow the caller's own records.",
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "description": "Unauthenticated"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "State conflict"
+          },
+          "422": {
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "query",
+            "name": "task_id",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "course_id",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ]
+      }
+    },
+    "/api/v1/courses/{course_id}/statistics": {
+      "get": {
+        "summary": "Course class completion statistics",
+        "description": "Course teacher only. total_students = current enrollments; submitted_students = distinct students with a submission for any Published task. Each (student, Published task) pair is counted once: completion_rate = completed_submissions/expected_submissions; per-task submitted/pending rates are included.",
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "description": "Unauthenticated"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "State conflict"
+          },
+          "422": {
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "course_id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ]
+      }
+    },
+    "/api/v1/courses/{course_id}/stats": {
+      "get": {
+        "summary": "Alias of course completion statistics",
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "description": "Unauthenticated"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "State conflict"
+          },
+          "422": {
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "course_id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ]
+      }
+    },
+    "/api/v1/courses/{course_id}/knowledge-points": {
+      "get": {
+        "summary": "List course knowledge points",
+        "description": "Course teacher and enrolled students; outsiders 403.",
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "description": "Unauthenticated"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "State conflict"
+          },
+          "422": {
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "course_id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ]
+      },
+      "post": {
+        "summary": "Register a knowledge point",
+        "description": "Course teacher only; duplicate names in the same course are 409. Needed before offline grade import.",
+        "responses": {
+          "201": {
+            "description": "Success"
+          },
+          "401": {
+            "description": "Unauthenticated"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "State conflict"
+          },
+          "422": {
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/KnowledgePointInput"
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "in": "path",
+            "name": "course_id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ]
+      }
+    },
+    "/api/v1/courses/{course_id}/offline-grades/import": {
+      "post": {
+        "summary": "Import offline grades from offline-grades-v1 JSON",
+        "description": "Course teacher only. Rows validate enrolled student_username, registered knowledge_point and score 0..100. Any invalid row rejects the entire batch with 422 detail.errors (1-based data row numbers) and no writes. Stores source_type=offline_import and never creates online submissions.",
+        "responses": {
+          "201": {
+            "description": "Success"
+          },
+          "401": {
+            "description": "Unauthenticated"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "State conflict"
+          },
+          "422": {
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OfflineGradeImport"
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "in": "path",
+            "name": "course_id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ]
+      }
+    },
+    "/api/v1/courses/{course_id}/offline-grades/import-file": {
+      "post": {
+        "summary": "Import offline grades from a .csv or .json file",
+        "description": "Course teacher only, max 2 MiB. CSV header must be exactly student_username,knowledge_point,score (UTF-8, optional BOM); .json uses OfflineGradeImport. Unknown template/extension, invalid rows or over-limit files reject the whole batch (415/422/413) and report errors. See docs/04-design/offline-grade-import-template.md.",
+        "responses": {
+          "201": {
+            "description": "Success"
+          },
+          "401": {
+            "description": "Unauthenticated"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "State conflict"
+          },
+          "422": {
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "course_id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "file"
+                ],
+                "properties": {
+                  "file": {
+                    "type": "string",
+                    "format": "binary"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/courses/{course_id}/offline-grades": {
+      "get": {
+        "summary": "List imported offline grades for a course",
+        "description": "Course teacher only. Includes member, knowledge point, score, provenance and imported_by/time.",
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "description": "Unauthenticated"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "State conflict"
+          },
+          "422": {
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "course_id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ]
+      }
     }
   },
   "components": {
@@ -909,6 +1559,125 @@
       "bearerAuth": {
         "type": "http",
         "scheme": "bearer"
+      }
+    },
+    "schemas": {
+      "LessonInput": {
+        "type": "object",
+        "required": [
+          "title"
+        ],
+        "properties": {
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          }
+        }
+      },
+      "FeedbackInput": {
+        "type": "object",
+        "required": [
+          "feedback"
+        ],
+        "properties": {
+          "feedback": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000
+          },
+          "score": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 100,
+            "nullable": true
+          },
+          "error_tags": {
+            "type": "array",
+            "maxItems": 20,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 50
+            }
+          }
+        }
+      },
+      "KnowledgePointInput": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          }
+        }
+      },
+      "SelfAssessmentInput": {
+        "type": "object",
+        "required": [
+          "content"
+        ],
+        "properties": {
+          "content": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 5000
+          }
+        }
+      },
+      "OfflineGradeRow": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "student_username",
+          "knowledge_point",
+          "score"
+        ],
+        "properties": {
+          "student_username": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100
+          },
+          "knowledge_point": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "score": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 100
+          }
+        }
+      },
+      "OfflineGradeImport": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "template_version",
+          "rows"
+        ],
+        "properties": {
+          "template_version": {
+            "type": "string",
+            "enum": [
+              "offline-grades-v1"
+            ]
+          },
+          "rows": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 1000,
+            "items": {
+              "$ref": "#/components/schemas/OfflineGradeRow"
+            }
+          }
+        }
       }
     }
   }
